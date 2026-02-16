@@ -30,9 +30,17 @@ logging.basicConfig(stream=sys.stdout) #, encoding='utf-8'
 _log = logging.getLogger(__name__)
 LOG_LEVELS = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"]
 
+class SpeedlinkSummary(nagiosplugin.Summary):
+	def __init__(self):
+		#TODO
+		self.thought = "Hm.."
+	
+	def ok(self, results):
+		return 'Tja..'
+
 class SpeedlinkContext(nagiosplugin.Context):
 	def __init__(self, name, fmt_metric=None, result_cls=nagiosplugin.Result):
-	 	 super(SpeedlinkContext, self).__init__(name, fmt_metric, result_cls)
+		 super().__init__(name, fmt_metric, result_cls)
 
 	def performance(self, metric, ressource):
 		return None
@@ -52,14 +60,20 @@ class SpeedlinkContext(nagiosplugin.Context):
 				return self.result_cls(nagiosplugin.Ok, None, metric)
 			else:
 				return self.result_cls(nagiosplugin.Critical, None, metric)
+		elif self.name.startswith('WLAN'):
+			if metric.value == 'Aktiviert':			
+				return self.result_cls(nagiosplugin.Ok, None, metric)
+			else:
+				return self.result_cls(nagiosplugin.Warning, None, metric)
 		else:
 			return self.result_cls(nagiosplugin.Ok, None, metric)
 
-
 class Speedlink(nagiosplugin.Resource):
 	
-	def __init__(self, host, username, password, use_ssl=True, verify_ssl=False):
-				
+	def __init__(self, host, username, password, check=None, use_ssl=True, verify_ssl=False):
+		
+		self.possible_checks = ['DSL', 'Internet', 'WLAN24', 'WLAN50', 'Phone']
+		self.checks = self.possible_checks
 		self.host = host
 		self.username = username
 		self.password = password
@@ -67,6 +81,7 @@ class Speedlink(nagiosplugin.Resource):
 		self.verify_ssl = verify_ssl
 		self.session = requests.Session()
 		self.logged_in = False
+		self.soup = None
 		
 		if self.use_ssl:
 			self.url = 'https://'
@@ -74,13 +89,25 @@ class Speedlink(nagiosplugin.Resource):
 			self.url = 'http://'
 			
 		self.url += self.host
-				
+								
 		_log.debug('Host: %s', self.host)
 		_log.debug('User (Pw): %s (%a)', self.username, self.password)
 		_log.debug('use_ssl is set to %s', self.use_ssl)
 		_log.debug('verify_ssl is set to %s', self.verify_ssl)
 		
-	def getRequest(self):
+		if isinstance(check, str):
+			_log.debug('Just check %s', check)
+			self.checks = [check]
+		elif isinstance(check, list):
+			if len(check) > 0:
+				_log.debug('Got a List of Checks: %s', check)
+				self.checks = []
+				for e in check:
+					if e in self.possible_checks:
+						self.checks.add(e)			
+
+		
+	def cook(self):
 		login_data = None
 	
 		if not self.logged_in:		
@@ -105,26 +132,35 @@ class Speedlink(nagiosplugin.Resource):
 			
 		if msg:
 			if msg.get_text().find('gesperrt'):
-				_log.info('Error on Login: %s', msg.get_text())	
+				_log.info('Error on Login: %s', msg.get_text()) 
 				return False
 				
 		_log.info('Successfully logged in!')
 		self.logged_in = True
-		return soup
+		self.soup = soup
 		
-	def getDataFromSoup(self, soup, flavour):
+	def getDataFromSoup(self, flavour):
+		
+		n = 1
 		
 		if flavour == 'DSL':
 			tableid = 'StgTable_dsl_2'
 		elif flavour == 'Internet':
 			tableid = 'StgTable_internet_2'
+		elif flavour == 'WLAN24':
+			tableid = 'StgTable_wlan24_2'
+		elif flavour == 'WLAN50':
+			tableid = 'StgTable_wlan50_2'
+		elif flavour == 'Phone':
+			tableid = 'StgTable_phone_2'
+			#n = 2
 		else:
 			return False
 		
-		dish = soup.find('table', id=tableid)
+		dish = self.soup.find('table', id=tableid)
 		
 		garnish = {}
-		
+				
 		if dish:
 			_log.info('Checking %s Status..', flavour)
 			rows = dish.find_all('tr')
@@ -143,9 +179,10 @@ class Speedlink(nagiosplugin.Resource):
 						cols[0] = cols[0].strip() 
 						if cols[0] == 'DSL':
 							cols[0] = 'Status'
-						cols[1] = cols[1].replace(u'\xa0', u' ').strip() 
-						_log.debug("{0} {1}: {2}".format(flavour, cols[0], cols[1]))
-						garnish[cols[0]] = cols[1]
+										
+						cols[n] = cols[n].replace(u'\xa0', u' ').strip() 
+						_log.debug("{0} {1}: {2}".format(flavour, cols[0], cols[n]))
+						garnish[cols[0]] = cols[n]
 						
 				_log.debug('Number of Rows: %i', r)		
 		else:
@@ -153,25 +190,32 @@ class Speedlink(nagiosplugin.Resource):
 			return False
 		
 		return garnish
-			
-	def probe(self):		
-		# TODO
-		soup = self.getRequest()
 		
-		if not soup:
+	def tasteSoup(self, flavour):
+		
+		_log.debug('Checking %s Status', flavour)
+		status = None
+
+		if self.soup is None:
+			self.cook()
+		
+		if self.soup is None:
 			_log.info('Error: No soup left over from request!')
 			return [nagiosplugin.Metric('speedlink_status', None)]
+			
+		taste = self.getDataFromSoup(flavour)
 		
-		dsl = self.getDataFromSoup(soup,'DSL')
-		if dsl:
-			_log.debug('DSL: %s', str(dsl))
-			yield nagiosplugin.Metric('DSL Status', dsl['Status'])
+		if taste:
+			_log.debug(flavour+': %s', str(taste))
+			status = taste['Status']		
 			
-		internet = self.getDataFromSoup(soup,'Internet')
-		_log.debug('Internet: %s', str(internet))
-		if internet:		
-			yield nagiosplugin.Metric('Internet Status', internet['Status'])
+		return nagiosplugin.Metric('{0} Status'.format(flavour), status)
+		
 			
+	def probe(self):
+		for e in self.checks:
+			yield self.tasteSoup(e)
+
 
 @nagiosplugin.guarded
 def main():
@@ -181,6 +225,10 @@ def main():
 		argp.add_argument('-H', '--host', metavar='ADDRESS', required=True, help='Speedlink host name or IP Address')		
 		argp.add_argument('-u', '--username', metavar='USER', default='admin', help='Speedlink user name (default: admin)')
 		argp.add_argument('-p', '--password', metavar='PASSWD', required=True, help='User\'s password')
+		argp.add_argument('-d', '--dsl', action='store_true', help='Check DSL Status')
+		argp.add_argument('-i', '--internet', action='store_true', help='Check Internet Connection Status')
+		argp.add_argument('-24', '--wlan24', action='store_true', help='Check WLAN 2.4 Ghz Status')
+		argp.add_argument('-50', '--wlan50', action='store_true', help='Check WLAN 5.0 Ghz Status')
 		argp.add_argument('-w', '--warning', metavar='RANGE', default='', help='Return warning if value is outside RANGE')
 		argp.add_argument('-c', '--critical', metavar='RANGE', default='', help='return critical if value is outside RANGE')
 		argp.add_argument('-t', '--timeout', metavar='SECONDS', default='10', help='Seconds before connection times out (default: 10)')
@@ -196,10 +244,26 @@ def main():
 		_log.info("Log Level is set to {0} ({1})".format(loglevel, LOG_LEVELS[loglevel]))
 		_log.info("Timeout is set to {0}".format(args.timeout))
 		
-		check = nagiosplugin.Check(
-			Speedlink(args.host, args.username, args.password, args.verify_ssl),
-			SpeedlinkContext('DSL Status'),
-			SpeedlinkContext('Internet Status'))
+		checklist = []
+		
+		if args.dsl:
+			checklist.append('DSL')
+						
+		if args.internet:
+			checklist.append('Internet')
+			
+		if args.wlan24:
+			checklist.append('WLAN24')
+			
+		if args.wlan50:
+			checklist.append('WLAN50 Status')
+			
+		_log.debug("Checklist: {0}".format(checklist))
+			
+		check = nagiosplugin.Check(Speedlink(args.host, args.username, args.password, checklist))
+		for e in checklist:
+			_log.debug('Adding Context: {0} Status'.format(e))
+			check.add(SpeedlinkContext('{0} Status'.format(e)))
 		
 		check.main(args.verbose, args.timeout)
 

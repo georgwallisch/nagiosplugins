@@ -29,6 +29,8 @@ logging.basicConfig(stream=sys.stdout) #, encoding='utf-8'
 _log = logging.getLogger(__name__)
 LOG_LEVELS = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"]
 
+MEM_BASE_UNITS = {'B': 1, 'KiB': 1024, 'MiB': 1048576, 'GiB': 1073741824, 'TiB': 1099511627776, 'KB': 1000, 'MB': 1000000, 'GB': 1000000000, 'TB': 1000000000000}
+MEM_BASE_UNIT = 'B'
 
 class ProxmoxContext(nagiosplugin.Context):
 	def __init__(self, name, fmt_metric=None, result_cls=nagiosplugin.Result):
@@ -155,13 +157,15 @@ class ProxmoxMemoryUsage(Proxmox):
 			if i['type'] == "node":
 				_log.debug('Getting node: %s', i['node'])
 				if i['node'] == self.node:
+					base = MEM_BASE_UNITS[MEM_BASE_UNIT]
 					_log.debug('Memory raw value: %i', i['mem'])
 					_log.debug('Memory max value: %i', i['maxmem'])
-					mem = round(i['mem'] / (1024 * 1024), 1)
+					mem = round(i['mem'] / (base), 1)
 					pct = round(i['mem'] / i['maxmem'] * 100, 2)
 					_log.debug('Memory rate is: %f', pct)
-					return [nagiosplugin.Metric('mem_usage_total', mem, uom='MiB', min=0),
-						nagiosplugin.Metric('mem_usage_rate', pct, uom='%', min=0)] 
+					#yield nagiosplugin.Metric('total', mem, uom='MiB', min=0, context='mem_usage')
+					#yield nagiosplugin.Metric('rate', pct, uom='%', min=0, context='mem_usage')	
+					return [nagiosplugin.Metric('mem_usage_total', mem, uom=f" {MEM_BASE_UNIT}", min=0), nagiosplugin.Metric('mem_usage_rate', pct, uom='%', min=0)]
 		
 class ProxmoxSubscription(Proxmox):
 	
@@ -215,6 +219,9 @@ class ProxmoxUpdates(Proxmox):
 
 @nagiosplugin.guarded
 def main():
+	
+	global MEM_BASE_UNIT
+	
 	try:
 		argp = argparse.ArgumentParser(description=__doc__)
 		
@@ -222,7 +229,9 @@ def main():
 		argp.add_argument('-N', '--node', metavar='NODENAME', required=True, help='Proxmox node name (e.g. \'pmx\' or \'pve\')')
 		argp.add_argument('-u', '--username', metavar='USER', default='root@pam', help='Proxmox user name')
 		argp.add_argument('-p', '--password', metavar='PASSWD', required=True, help='User\'s password')
-		argp.add_argument('-m', '--mem-usage', action='store_true', help='Check memory usage of NODE')
+		argp.add_argument('-m', '--mem-usage', action='store_true', help='Check memory usage of NODE as percentage')
+		argp.add_argument('-M', '--mem-usage-total', action='store_true', help='Check memory usage of NODE as absolute value in Megabytes')
+		argp.add_argument('-B', '--mem-base-unit', metavar='BASEUNIT', help="Memory base unit. Possible values are {0} (default: {1}".format(MEM_BASE_UNITS.keys(), MEM_BASE_UNIT))
 		argp.add_argument('-w', '--warning', metavar='RANGE', default='', help='Return warning if value is outside RANGE')
 		argp.add_argument('-c', '--critical', metavar='RANGE', default='', help='return critical if value is outside RANGE')
 		argp.add_argument('-t', '--timeout', metavar='SECONDS', default='10', help='Seconds before connection times out (default: 10)')
@@ -270,14 +279,23 @@ def main():
 			print("\nThat's it!")
 			sys.exit(0)
 	
+		if args.mem_base_unit:
+			if(args.mem_base_unit in MEM_BASE_UNITS):
+				MEM_BASE_UNIT = args.mem_base_unit
+				_log.info("MEM_BASE_UNIT set to ", MEM_BASE_UNIT)
+			else:
+				_log.info("Supplied mem base unit is invalid: ", MEM_BASE_UNIT)
+	
 		if args.service:
 			check = nagiosplugin.Check(ProxmoxService(args.host, args.username, args.password, args.node, args.service, args.verify_ssl), ProxmoxContext('service_status'))
 		elif args.mem_usage:
-			check = nagiosplugin.Check(ProxmoxMemoryUsage(args.host, args.username, args.password, args.node, args.verify_ssl), nagiosplugin.ScalarContext('mem_usage_rate', args.warning, args.critical, fmt_metric='Memory usage rate of node {0}'.format(args.node)),  nagiosplugin.ScalarContext('mem_usage_total', fmt_metric='Memory usage total of node {0}'.format(args.node)))
+			check = nagiosplugin.Check(ProxmoxMemoryUsage(args.host, args.username, args.password, args.node, args.verify_ssl), nagiosplugin.ScalarContext('mem_usage_rate', args.warning, args.critical), nagiosplugin.ScalarContext('mem_usage_total'))
+		elif args.mem_usage_total:
+			check = nagiosplugin.Check(ProxmoxMemoryUsage(args.host, args.username, args.password, args.node, args.verify_ssl), nagiosplugin.ScalarContext('mem_usage_total', args.warning, args.critical), nagiosplugin.ScalarContext('mem_usage_rate'))
 		elif args.sub_status:
 			check = nagiosplugin.Check(ProxmoxSubscription(args.host, args.username, args.password, args.node, args.verify_ssl), ProxmoxContext('subscription_status'))
 		elif args.updates:
-			check = nagiosplugin.Check(ProxmoxUpdates(args.host, args.username, args.password, args.node, args.verify_ssl), nagiosplugin.ScalarContext('updates_total', warning=1, fmt_metric='Total updates of node {0}'.format(args.node)), nagiosplugin.ScalarContext('updates_normal', critical=1, fmt_metric='Normal updates of node {0}'.format(args.node)), nagiosplugin.ScalarContext('updates_optional', warning=1, fmt_metric='Optional updates of node {0}'.format(args.node)))
+			check = nagiosplugin.Check(ProxmoxUpdates(args.host, args.username, args.password, args.node, args.verify_ssl), nagiosplugin.ScalarContext('updates_total', warning=1), nagiosplugin.ScalarContext('updates_normal', critical=1), nagiosplugin.ScalarContext('updates_optional', warning=1))
 		elif args.name:
 			_log.debug("VM Name is set to {0}".format(args.vmname))
 			check = nagiosplugin.Check(ProxmoxVM(args.host, args.username, args.password, args.node, vmname=args.name, verify_ssl=args.verify_ssl), ProxmoxContext('vm_status'))
@@ -292,6 +310,8 @@ def main():
 																	   
 	except KeyboardInterrupt:
 		print("\nAbbruch durch Benutzer Ctrl+C")
+	except KeyError as e:
+		print("Key Not Found in Dictionary: ", e)
 	except TypeError as e:
 		exc_type, exc_obj, exc_tb = sys.exc_info()
 		print("Type Error: {0} in line {1}".format(e, exc_tb.tb_lineno))
