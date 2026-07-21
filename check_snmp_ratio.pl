@@ -106,7 +106,7 @@ $np->add_arg(
 	);
 $np->add_arg(
 	spec => 'critical|c=s',
-	help => 'Warning Threshold. See https://www.monitoring-plugins.org/doc/guidelines.html#THRESHOLDFORMAT for the threshold format. ',
+	help => 'Critical Threshold. See https://www.monitoring-plugins.org/doc/guidelines.html#THRESHOLDFORMAT for the threshold format. ',
 	);
 
 # Parse and process arguments
@@ -136,8 +136,6 @@ else {
     $np->plugin_die("Unknown SNMP version '".$np->opts->snmp_version."'.");
 }
 
-alarm($timeout);
-
 # ------------------------------------------------------
 # Start here with Main Program
 # ------------------------------------------------------
@@ -147,7 +145,8 @@ my ($session, $error) = Net::SNMP->session(
    -hostname    => $host,
    -community   => $community,
    -port 		=> $port,
-   -version     => $snmpver
+   -version     => $snmpver,
+   -timeout     => $timeout
    );
 
 if(!defined $session) {
@@ -166,9 +165,9 @@ if(!defined $result) {
 my $v1 = $result->{$oid1};
 my $v2 = $result->{$oid2};
 
-printf "FIRST VALUE:\t\t$v1\nSECOND VALUE:\t\t$v2\n\n" if ($np->opts->verbose);
-
 $session->close();
+
+printf "FIRST VALUE:\t\t$v1\nSECOND VALUE:\t\t$v2\n\n" if ($np->opts->verbose);
 
 my $code = $ERRORS{'UNKNOWN'};
 my $ratio;
@@ -211,13 +210,9 @@ $np->add_perfdata(
 
 $np->plugin_exit(
         return_code => $code,
-        message     => " ".$label." = ".$ratio.$uom
+        message     => $label." = ".$ratio.$uom
   );
 
-# Create Nagios-Output and End the Plugin
-
-#my ($code, $message) = $np->check_messages(join => "<BR>",join_all => "<BR>");
-#$np->plugin_exit($code, $message);
 
 exit $ERRORS{'OK'}
 # ------------------------------------------------------
