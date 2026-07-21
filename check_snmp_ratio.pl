@@ -145,8 +145,7 @@ my ($session, $error) = Net::SNMP->session(
    -hostname    => $host,
    -community   => $community,
    -port 		=> $port,
-   -version     => $snmpver,
-   -timeout     => $timeout
+   -version     => $snmpver
    );
 
 if(!defined $session) {

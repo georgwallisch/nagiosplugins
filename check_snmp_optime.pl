@@ -118,7 +118,6 @@ my ($session, $error) = Net::SNMP->session(
    -community   => $community,
    -port 		=> $port,
    -version     => $snmpver,
-   -timeout     => $timeout
    );
 
 if(!defined $session) {
