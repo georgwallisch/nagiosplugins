@@ -109,6 +109,12 @@ else {
     $np->plugin_die("Unknown SNMP version '".$np->opts->snmp_version."'.");
 }
 
+$SIG{ALRM} = sub {
+    $np->plugin_die("Plugin timed out after ${timeout}s");
+};
+
+alarm($timeout);
+
 # ------------------------------------------------------
 # Start here with Main Program
 # ------------------------------------------------------
@@ -189,6 +195,8 @@ $np->plugin_exit(
         return_code => $code,
         message     => $label." = ".$period.$uom." (".$value.")"
   );
+
+alarm(0);
 
 exit $ERRORS{'OK'}
 # ------------------------------------------------------
