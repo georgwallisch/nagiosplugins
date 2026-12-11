@@ -6,15 +6,15 @@
 
 __author__ = "Georg Wallisch"
 __contact__ = "gw@phpco.de"
-__copyright__ = "Copyright © 2025 by Georg Wallisch"
+__copyright__ = "Copyright © 2026 by Georg Wallisch"
 __credits__ = ["Georg Wallisch"]
-__date__ = "2025/07/13"
+__date__ = "2026/12/11"
 __deprecated__ = False
 __email__ =  "gw@phpco.de"
 __license__ = "open source software"
 __maintainer__ = "Georg Wallisch"
-__status__ = "alpha"
-__version__ = "0.2"
+__status__ = "beta"
+__version__ = "0.3"
 __doc__= "Proxmox PVE monitoring plugin"
 
 
@@ -23,6 +23,7 @@ import sys, os
 from proxmoxer import ProxmoxAPI
 import nagiosplugin
 import logging
+import urllib3
 
 
 logging.basicConfig(stream=sys.stdout) #, encoding='utf-8'
@@ -31,7 +32,7 @@ LOG_LEVELS = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"]
 
 MEM_BASE_UNITS = {'B': 1, 'KiB': 1024, 'MiB': 1048576, 'GiB': 1073741824, 'TiB': 1099511627776, 'KB': 1000, 'MB': 1000000, 'GB': 1000000000, 'TB': 1000000000000}
 MEM_BASE_UNIT = 'B'
-
+DEFAULT_TIMEOUT = 10
 
 class ProxmoxContext(nagiosplugin.Context):
 
@@ -44,7 +45,7 @@ class ProxmoxContext(nagiosplugin.Context):
             _log.debug('Metric value is NONE!')
             return self.result_cls(nagiosplugin.Unknown, None, metric)
         elif self.name == 'subscription_status':
-            self.fmt_metric = 'Subscription Status is' + metric.value
+            self.fmt_metric = 'Subscription Status is ' + metric.value
             _log.debug('Subscription seems to be %s',metric.value)
             if metric.value == "active":            
                 return self.result_cls(nagiosplugin.Ok, None, metric)
@@ -84,18 +85,7 @@ class ProxmoxContext(nagiosplugin.Context):
         return self.result_cls(nagiosplugin.Unknown, None, metric)
 
 
-class ProxmoxUpdatesContext(nagiosplugin.Context):
-
-    def evaluate(self, metric, resource):
-        return self.result_cls(nagiosplugin.Ok, None, metric)
-
-
-class ProxmoxMemoryContext(nagiosplugin.Context):
-
-    def __init__(self, name, warning=None, critical=None):
-        super().__init__(name)
-        self.warning = nagiosplugin.Range(warning) if warning else None
-        self.critical = nagiosplugin.Range(critical) if critical else None
+class ProxmoxMemoryContext(nagiosplugin.ScalarContext):
 
     def evaluate(self, metric, resource):
         value = metric.value
@@ -103,14 +93,14 @@ class ProxmoxMemoryContext(nagiosplugin.Context):
         if value is None:
             return self.result_cls(nagiosplugin.Unknown, "No data", metric)
 
-        if self.critical and value not in self.critical:
+        if value not in self.critical:
             return self.result_cls(
                 nagiosplugin.Critical,
                 f"RAM usage critical: {value:.2f}%",
                 metric
             )
 
-        if self.warning and value not in self.warning:
+        if value not in self.warning:
             return self.result_cls(
                 nagiosplugin.Warn,
                 f"RAM usage warning: {value:.2f}%",
@@ -121,7 +111,7 @@ class ProxmoxMemoryContext(nagiosplugin.Context):
             nagiosplugin.Ok,
             f"RAM usage OK: {value:.2f}%",
             metric
-        )       
+        )     
 
 
 class NoopContext(nagiosplugin.Context):
@@ -164,7 +154,7 @@ class UpdatesSummary(nagiosplugin.Summary):
         if total is None:
             return "No update data"
 
-        # 🔥 deine Logik:
+        # Logik:
         if normal and normal > 0:
             return f"{normal} normal updates available ({total} total)"
 
@@ -205,7 +195,7 @@ class MemorySummary(nagiosplugin.Summary):
             rate = used / maxmem * 100
     
         if rate is not None and used is not None and maxmem is not None:
-            return f"RAM usage: {rate:.2f}% ({used} / {maxmem} B)"
+            return f"RAM usage: {rate:.2f}% ({used} / {maxmem} {MEM_BASE_UNIT})"
     
         if rate is not None:
             return f"RAM usage: {rate:.2f}%"
@@ -215,21 +205,17 @@ class MemorySummary(nagiosplugin.Summary):
 
 class Proxmox(nagiosplugin.Resource):
     
-    def __init__(self, host, username, password, node, verify_ssl=False):
-                
+    def __init__(self, host, node, auth, verify_ssl=False):
+        self.host = host
         self.node = node
-        self.host = host                                          
-        self.username = username
-        self.password = password
         self.verify_ssl = verify_ssl
-        
-        _log.debug('Host: %s', self.host)
-        _log.debug('User (Pw): %s (%a)', self.username, self.password)
-        _log.debug('Node: %s', self.node)
-        _log.debug('verify_ssl is set to %s', self.verify_ssl)
-        
+        _log.debug('Host: %s', host)
+        _log.debug('Node: %s', node)
+        _log.debug('Auth: %s', 'token' if 'token_name' in auth else 'password')
         try:
-            self.proxmox = ProxmoxAPI(self.host, user=self.username, password=self.password, verify_ssl=self.verify_ssl)
+            if not verify_ssl:
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            self.proxmox = ProxmoxAPI(host, verify_ssl=verify_ssl, **auth)
         except Exception as e:
             print("ProxmoxAPI error: {0}".format(e))
             raise
@@ -242,8 +228,10 @@ class Proxmox(nagiosplugin.Resource):
                         
     def list_vms(self):
         vms = []
-        for s in self.proxmox.nodes(self.node).qemu.get():
-            vms.append("{0} ({1})".format(s['name'], s['vmid']))
+        node = self.proxmox.nodes(self.node)
+        for kind in ('qemu', 'lxc'):
+            for s in getattr(node, kind).get():
+                vms.append("{0} ({1}, {2})".format(s.get('name'), s['vmid'], kind))
         return vms
         
     def list_services(self):
@@ -263,42 +251,22 @@ class Proxmox(nagiosplugin.Resource):
 
 
 class ProxmoxService(Proxmox):
-    
-    def __init__(self, host, username, password, node, service, verify_ssl=False):
+    def __init__(self, host, node, auth, service, verify_ssl=False):
         self.service = service
-        super().__init__(host, username, password, node, verify_ssl)
+        super().__init__(host, node, auth, verify_ssl)
         
     def probe(self):
         _log.info('Checking status of service: %s', self.service)
         for s in self.proxmox.nodes(self.node).services.get():
             if s['name'] == self.service:
                 _log.debug('Status of service %s is %s', s['name'], s['state'])
-                return [nagiosplugin.Metric('service_status', s['online'])]
+                return [nagiosplugin.Metric('service_status', 1 if s['state'] == 'running' else 0)]
         _log.debug('Service %s not found!', self.service)
         return [nagiosplugin.Metric('service_status', None)]        
 
 
 class ProxmoxMemoryUsage(Proxmox):
-    
-    def __init__(self, host, username, password, node, verify_ssl=False):
-        super().__init__(host, username, password, node, verify_ssl)
-        
-    def evaluate(self, metric, resource):
-        value = metric.value
-    
-        if value is None:
-            return self.result_cls(nagiosplugin.Unknown, "No data", metric)
-    
-        msg = f"RAM usage: {value:.2f}%"
-    
-        if self.critical and value not in self.critical:
-            return self.result_cls(nagiosplugin.Critical, msg, metric)
-    
-        if self.warning and value not in self.warning:
-            return self.result_cls(nagiosplugin.Warn, msg, metric)
-    
-        return self.result_cls(nagiosplugin.Ok, msg, metric)
-        
+      
     def probe(self):
         for i in self.proxmox.cluster.resources.get():
             if i['type'] == "node":
@@ -307,9 +275,10 @@ class ProxmoxMemoryUsage(Proxmox):
                     base = MEM_BASE_UNITS[MEM_BASE_UNIT]
                     _log.debug('Memory raw value: %i', i['mem'])
                     _log.debug('Memory max value: %i', i['maxmem'])
-                    mem = int(round(i['mem'] / (base), 1))
-                    pct = round(i['mem'] / i['maxmem'] * 100, 2)
-                    maxmem = int(round(i['maxmem'] / (base), 1))
+                    prec = 2 if base > 1 else 0
+                    mem = round(i['mem'] / base, prec)
+                    pct = round(i['mem'] / i['maxmem'] * 100, 1)
+                    maxmem = round(i['maxmem'] / base, prec)
                     _log.debug('Memory rate is: %f', pct)
                     
                     yield nagiosplugin.Metric(
@@ -324,25 +293,22 @@ class ProxmoxMemoryUsage(Proxmox):
                     yield nagiosplugin.Metric(
                         'ram_used',
                         mem,
-                        uom=f" {MEM_BASE_UNIT}",
+                        uom=MEM_BASE_UNIT,
                         min=0,
-                        max=int(maxmem),
+                        max=maxmem,
                         context='mem_usage_total'
                     )
                     
                     yield nagiosplugin.Metric(
                         'ram_max',
                         maxmem,
-                        uom=f" {MEM_BASE_UNIT}",
+                        uom=MEM_BASE_UNIT,
                         min=0,
-                        context='mem_usage_total'
+                        context='mem_max'
                     )
          
         
 class ProxmoxSubscription(Proxmox):
-    
-    def __init__(self, host, username, password, node, verify_ssl=False):
-        super().__init__(host, username, password, node, verify_ssl)
         
     def probe(self):
         _log.info('Checking subscription status of node: %s', self.node)
@@ -352,72 +318,28 @@ class ProxmoxSubscription(Proxmox):
 
 
 class ProxmoxVM(Proxmox):
-    
-    def __init__(self, host, username, password, node, vmname=None, vmid=None, verify_ssl=False):
-        super().__init__(host, username, password, node, verify_ssl)
+    def __init__(self, host, node, auth, vmname=None, vmid=None, verify_ssl=False):
+        super().__init__(host, node, auth, verify_ssl)
         self.vmname = vmname
-        if vmid is not None:
-            self.vmid = int(vmid)
+        self.vmid = int(vmid) if vmid is not None else None
         
     def probe(self):
-        _log.info('Checking status of VM %s (%s) on node: %s', self.vmname, self.vmid, self.node)
-        for s in self.proxmox.nodes(self.node).qemu.get():
-            _log.debug('Checking %s (%i): %s', s['name'], s['vmid'], s['status'])
-            if self.vmname is not None and s['name'] == self.vmname:
-                _log.debug('Status of VM %s is %s', s['name'], s['status'])
-                return [nagiosplugin.Metric('vm_status', s['status'])]
-            elif self.vmid is not None and s['vmid'] == self.vmid:
-                _log.debug('Status of VMID %i is %s', s['vmid'], s['status'])
-                return [nagiosplugin.Metric('vm_status', s['status'])]
-        _log.info('VM %s (%i) not found!', self.vmname, self.vmid)
+        _log.info('Checking status of VM/CT %s (%s) on node: %s', self.vmname, self.vmid, self.node)
+        node = self.proxmox.nodes(self.node)
+        for kind in ('qemu', 'lxc'):
+            for s in getattr(node, kind).get():
+                _log.debug('Checking %s %s (%i): %s', kind, s.get('name'), s['vmid'], s['status'])
+                if self.vmname is not None and s.get('name') == self.vmname:
+                    _log.debug('Status of %s %s is %s', kind, s['name'], s['status'])
+                    return [nagiosplugin.Metric('vm_status', s['status'])]
+                elif self.vmid is not None and s['vmid'] == self.vmid:
+                    _log.debug('Status of %s %i is %s', kind, s['vmid'], s['status'])
+                    return [nagiosplugin.Metric('vm_status', s['status'])]
+        _log.info('VM/CT %s (%s) not found!', self.vmname, self.vmid)
         return [nagiosplugin.Metric('vm_status', None)]
 
 
-class ProxmoxUpdatesEvalContext(nagiosplugin.Context):
-    
-    def evaluate(self, metric, resource):
-
-        # wir greifen später über resource auf alle Werte zu
-        return self.result_cls(nagiosplugin.Ok, None, metric)
-
-    def finalize(self, results):
-        total = None
-        optional = None
-        normal = None
-
-        for r in results:
-            if r.metric.name == 'updates_total':
-                total = r.metric.value
-            elif r.metric.name == 'updates_optional':
-                optional = r.metric.value
-            elif r.metric.name == 'updates_normal':
-                normal = r.metric.value
-
-        if total is None:
-            return nagiosplugin.Result(nagiosplugin.Unknown, "No update data")
-
-        if normal and normal > 0:
-            return nagiosplugin.Result(
-                nagiosplugin.Critical,
-                f"{normal} normal updates available"
-            )
-
-        if optional and optional > 0:
-            return nagiosplugin.Result(
-                nagiosplugin.Warn,
-                f"{optional} optional updates available"
-            )
-
-        return nagiosplugin.Result(
-            nagiosplugin.Ok,
-            "System up to date"
-        )
-
-
 class ProxmoxUpdates(Proxmox):
-    
-    def __init__(self, host, username, password, node, verify_ssl=False):
-        super().__init__(host, username, password, node, verify_ssl)        
         
     def probe(self):
         _log.info('Checking apt/updates of node: %s', self.node)
@@ -429,9 +351,19 @@ class ProxmoxUpdates(Proxmox):
             if 'Priority' in s and s['Priority'] == 'optional':
                 optional += 1
         updates = total - optional          
-        _log.info('Found %i updates (containing %i optinal', total, optional)
+        _log.info('Found %i updates (containing %i optional', total, optional)
         return [nagiosplugin.Metric('updates_total', total), nagiosplugin.Metric('updates_optional', optional), nagiosplugin.Metric('updates_normal', updates)]
-
+        
+def build_auth(args):
+    if args.token_name:
+        token_value = args.token_value or os.environ.get('PVE_TOKEN_VALUE')
+        if not token_value:
+            raise ValueError('--token-name requires --token-value or env PVE_TOKEN_VALUE')
+        return {'user': args.username, 'token_name': args.token_name, 'token_value': token_value}
+    password = args.password or os.environ.get('PVE_PASSWORD')
+    if password:
+        return {'user': args.username, 'password': password}
+    raise ValueError('Either --token-name (+ token value) or --password is required')
 
 @nagiosplugin.guarded
 def main():
@@ -442,115 +374,117 @@ def main():
         argp = argparse.ArgumentParser(description=__doc__)
         
         argp.add_argument('-H', '--host', metavar='ADDRESS', required=True, help='Proxmox host name or IP Address')
-        argp.add_argument('-N', '--node', metavar='NODENAME', required=True, help='Proxmox node name (e.g. \'pmx\' or \'pve\')')
+        argp.add_argument('-N', '--node', metavar='NODENAME', help='Proxmox node name (e.g. \'pmx\' or \'pve\')')
         argp.add_argument('-u', '--username', metavar='USER', default='root@pam', help='Proxmox user name')
-        argp.add_argument('-p', '--password', metavar='PASSWD', required=True, help='User\'s password')
+        argp.add_argument('-p', '--password', metavar='PASSWD', help='Password (visible in the process list; prefer the environment variable PVE_PASSWORD)')
+        argp.add_argument('-T', '--token-name', metavar='TOKENID', help='API token name (the part after "!"), e.g. icinga')
+        argp.add_argument('-X', '--token-value', metavar='SECRET', help='API token secret. Note: a secret passed on the command line is visible in the process list (ps); prefer the environment variable PVE_TOKEN_VALUE.')
         argp.add_argument('-m', '--mem-usage', action='store_true', help='Check memory usage of NODE as percentage')
-        argp.add_argument('-M', '--mem-usage-total', action='store_true', help='Check memory usage of NODE as absolute value in Megabytes')
-        argp.add_argument('-B', '--mem-base-unit', metavar='BASEUNIT', help="Memory base unit. Possible values are {0} (default: {1}".format(MEM_BASE_UNITS.keys(), MEM_BASE_UNIT))
+        argp.add_argument('-M', '--mem-usage-total', action='store_true', help='Check memory usage of NODE as absolute value')
+        argp.add_argument('-B', '--mem-base-unit', metavar='BASEUNIT', help="Memory base unit. Possible values are {0} (default: {1})".format(', '.join(MEM_BASE_UNITS), MEM_BASE_UNIT))
         argp.add_argument('-w', '--warning', metavar='RANGE', default='', help='Return warning if value is outside RANGE')
         argp.add_argument('-c', '--critical', metavar='RANGE', default='', help='return critical if value is outside RANGE')
-        argp.add_argument('-t', '--timeout', metavar='SECONDS', default='10', help='Seconds before connection times out (default: 10)')
+        argp.add_argument('-t', '--timeout', metavar='SECONDS', type=int, default=DEFAULT_TIMEOUT, help="Seconds before connection times out (default: {0})".format(DEFAULT_TIMEOUT))
         argp.add_argument('-S', '--verify-ssl', action='store_true', help='Only use if you have set up valid SSL certificates')
         argp.add_argument('-s', '--service', metavar='NAME', help='Check status of SERVICE')
         argp.add_argument('-b', '--sub-status', action='store_true', help='Check Proxmox subscription status')
-        argp.add_argument('-v', '--verbose', action='count', default=0, help='increase output verbosity (use up to 3 times)')
-        argp.add_argument('-i', '--vmid', metavar='VMID', help='Virtual Machine ID (vmid) to check')
-        argp.add_argument('-n', '--name', metavar='NAME', help='Virtual Machine name to check')
+        argp.add_argument('-v', '--verbose', action='count', default=0, help='increase output verbosity (use up to 4 times)')
+        argp.add_argument('-i', '--vmid', metavar='VMID', help='Virtual machine or container ID (vmid) to check')
+        argp.add_argument('-n', '--name', metavar='NAME', help='Virtual machine or container  name to check')
         argp.add_argument('-a', '--updates', action='store_true', help='Check for updates')
         argp.add_argument('--list-nodes', action='store_true', help='List all nodes')
-        argp.add_argument('--list-vms', action='store_true', help='List all virtual machines on node')
+        argp.add_argument('--list-vms', action='store_true', help='List all virtual machines or container on node')
         argp.add_argument('--list-services', action='store_true', help='List all services')
+        argp.add_argument('-V', '--version', action='version', version=__version__)
 
         args = argp.parse_args()
-        
+    
         loglevel = min(args.verbose, len(LOG_LEVELS)-1)
         _log.setLevel(LOG_LEVELS[loglevel])
                 
         _log.debug("Verbosity is set to {0}".format(args.verbose))
         _log.info("Log Level is set to {0} ({1})".format(loglevel, LOG_LEVELS[loglevel]))
         _log.info("Timeout is set to {0}".format(args.timeout))
-        
+
+        auth = build_auth(args)
+
         if args.list_nodes:
-            l = Proxmox(args.host, args.username, args.password, args.node, args.verify_ssl).list_nodes()
+            l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_nodes()
             print("\nList of all nodes on {0}:\n".format(args.host))
             for e in l:
                 print("* {0}".format(e))
-            print("\nThat's it!")
-            sys.exit(0)
+            print("\nUNKOWN: That's it!")
+            sys.exit(3)
             
         if args.list_vms:
-            l = Proxmox(args.host, args.username, args.password, args.node, args.verify_ssl).list_vms()
+            l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_vms()
             print("\nList of all VMs of node {0}:\n".format(args.node))
             for e in l:
                 print("* {0}".format(e))
-            print("\nThat's it!")
-            sys.exit(0)
+            print("\nUNKOWN: That's it!")
+            sys.exit(3)
         
         if args.list_services:
-            l = Proxmox(args.host, args.username, args.password, args.node, args.verify_ssl).list_services()
+            l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_services()
             print("\nList of all Services on {0}:\n".format(args.host))
             for e in l:
                 print("* {0}".format(e))
-            print("\nThat's it!")
-            sys.exit(0)
+            print("\nUNKOWN: That's it!")
+            sys.exit(3)
+            
+        if not args.node:
+            raise ValueError("No node name (e.g. \'pmx\' or \'pve\') given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))
     
         if args.mem_base_unit:
-            if(args.mem_base_unit in MEM_BASE_UNITS):
-                MEM_BASE_UNIT = args.mem_base_unit
-                _log.info("MEM_BASE_UNIT set to ", MEM_BASE_UNIT)
-            else:
-                _log.info("Supplied mem base unit is invalid: ", MEM_BASE_UNIT)
+            if args.mem_base_unit not in MEM_BASE_UNITS:
+                raise ValueError("Invalid memory base unit '{0}', valid: {1}".format(args.mem_base_unit, ', '.join(MEM_BASE_UNITS)))
+            MEM_BASE_UNIT = args.mem_base_unit
+            _log.info("MEM_BASE_UNIT set to %s", MEM_BASE_UNIT)          
     
         if args.service:
-            check = nagiosplugin.Check(ProxmoxService(args.host, args.username, args.password, args.node, args.service, args.verify_ssl), ProxmoxContext('service_status'))
+            check = nagiosplugin.Check(ProxmoxService(args.host, args.node, auth, args.service, args.verify_ssl), ProxmoxContext('service_status'))
         elif args.mem_usage:
             check = nagiosplugin.Check(
-                ProxmoxMemoryUsage(args.host, args.username, args.password, args.node, args.verify_ssl),                
+                ProxmoxMemoryUsage(args.host, args.node, auth, args.verify_ssl),                
                 ProxmoxMemoryContext('mem_usage_rate', args.warning, args.critical),
                 NoopContext('mem_usage_total'),
+                NoopContext('mem_max'),
                 MemorySummary()
             )
         elif args.mem_usage_total:
-            check = nagiosplugin.Check(ProxmoxMemoryUsage(args.host, args.username, args.password, args.node, args.verify_ssl), nagiosplugin.ScalarContext('mem_usage_total', args.warning, args.critical), NoopContext('mem_usage_rate'))
+            check = nagiosplugin.Check(
+                ProxmoxMemoryUsage(args.host, args.node, auth, args.verify_ssl),
+                nagiosplugin.ScalarContext('mem_usage_total', args.warning, args.critical),
+                NoopContext('mem_usage_rate'),
+                NoopContext('mem_max')
+            )
         elif args.sub_status:
-            check = nagiosplugin.Check(ProxmoxSubscription(args.host, args.username, args.password, args.node, args.verify_ssl), ProxmoxContext('subscription_status'))
+            check = nagiosplugin.Check(ProxmoxSubscription(args.host, args.node, auth, args.verify_ssl), ProxmoxContext('subscription_status'))
         elif args.updates:
             check = nagiosplugin.Check(
-                    ProxmoxUpdates(args.host, args.username, args.password, args.node, args.verify_ssl),
-                    ProxmoxUpdatesContext('updates_total'),
-                    ProxmoxUpdatesContext('updates_optional'),
-                    ProxmoxUpdatesContext('updates_normal'),
-                    ProxmoxUpdatesEvalContext('updates_eval'),
-                    UpdatesSummary()
-			)
+                ProxmoxUpdates(args.host, args.node, auth, args.verify_ssl),
+                nagiosplugin.ScalarContext('updates_total'),
+                nagiosplugin.ScalarContext('updates_optional', warning='0'),
+                nagiosplugin.ScalarContext('updates_normal', critical='0'),
+                UpdatesSummary()
+            )
         elif args.name:
-            _log.debug("VM Name is set to {0}".format(args.vmname))
-            check = nagiosplugin.Check(ProxmoxVM(args.host, args.username, args.password, args.node, vmname=args.name, verify_ssl=args.verify_ssl), ProxmoxContext('vm_status'))
+            _log.debug("VM Name is set to {0}".format(args.name))
+            check = nagiosplugin.Check(ProxmoxVM(args.host, args.node, auth, vmname=args.name, verify_ssl=args.verify_ssl), ProxmoxContext('vm_status'))
         elif args.vmid:
             _log.debug("VMID is set to {0}".format(args.vmid))
-            check = nagiosplugin.Check(ProxmoxVM(args.host, args.username, args.password, args.node, vmid=args.vmid, verify_ssl=args.verify_ssl), ProxmoxContext('vm_status'))
+            check = nagiosplugin.Check(ProxmoxVM(args.host, args.node, auth, vmid=args.vmid, verify_ssl=args.verify_ssl), ProxmoxContext('vm_status'))
         else:
-            check = nagiosplugin.Check(Proxmox(args.host, args.username, args.password, args.node, args.verify_ssl), ProxmoxContext('node_status'))
+            check = nagiosplugin.Check(Proxmox(args.host, args.node, auth, args.verify_ssl), ProxmoxContext('node_status'))
             
         check.main(args.verbose, args.timeout)
-
-                                                                       
+                                                                      
     except KeyboardInterrupt:
         print("\nAbbruch durch Benutzer Ctrl+C")
-    except KeyError as e:
-        print("Key Not Found in Dictionary: ", e)
-    except TypeError as e:
-        exc_type, exc_obj, exc_tb = sys.exc_info()
-        print("Type Error: {0} in line {1}".format(e, exc_tb.tb_lineno))
-    except RuntimeError as e:
-        print("RuntimeError: ",e)
     except Exception as e:
-        exc_type, exc_obj, exc_tb = sys.exc_info()
-        fname = os.path.split(exc_tb.tb_frame.f_code.co_filename)[1]
-        print("Unexpected error {0}: {1} in {2} line {3}".format(exc_type, e, fname, exc_tb.tb_lineno))
-#   finally:
-#       print("Finally ended")
+        print("ERROR: {0}\nUNKOWN: plugin execution".format(e))
+        sys.exit(3)
+
 
 
 if __name__ == '__main__':
