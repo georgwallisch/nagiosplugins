@@ -24,6 +24,7 @@ from proxmoxer import ProxmoxAPI
 import nagiosplugin
 import logging
 import urllib3
+import traceback  
 
 
 logging.basicConfig(stream=sys.stdout) #, encoding='utf-8'
@@ -367,10 +368,10 @@ def build_auth(args):
 
 @nagiosplugin.guarded
 def main():
-    
+    verbose = 0
     global MEM_BASE_UNIT
     
-    try:
+    try:        
         argp = argparse.ArgumentParser(description=__doc__)
         
         argp.add_argument('-H', '--host', metavar='ADDRESS', required=True, help='Proxmox host name or IP Address')
@@ -390,7 +391,7 @@ def main():
         argp.add_argument('-b', '--sub-status', action='store_true', help='Check Proxmox subscription status')
         argp.add_argument('-v', '--verbose', action='count', default=0, help='increase output verbosity (use up to 4 times)')
         argp.add_argument('-i', '--vmid', metavar='VMID', help='Virtual machine or container ID (vmid) to check')
-        argp.add_argument('-n', '--name', metavar='NAME', help='Virtual machine or container  name to check')
+        argp.add_argument('-n', '--name', metavar='NAME', help='Virtual machine or container name to check')
         argp.add_argument('-a', '--updates', action='store_true', help='Check for updates')
         argp.add_argument('--list-nodes', action='store_true', help='List all nodes')
         argp.add_argument('--list-vms', action='store_true', help='List all virtual machines or container on node')
@@ -398,6 +399,8 @@ def main():
         argp.add_argument('-V', '--version', action='version', version=__version__)
 
         args = argp.parse_args()
+        
+        verbose = args.verbose
     
         loglevel = min(args.verbose, len(LOG_LEVELS)-1)
         _log.setLevel(LOG_LEVELS[loglevel])
@@ -407,21 +410,24 @@ def main():
         _log.info("Timeout is set to {0}".format(args.timeout))
 
         auth = build_auth(args)
-
+            
         if args.list_nodes:
             l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_nodes()
             print("\nList of all nodes on {0}:\n".format(args.host))
             for e in l:
                 print("* {0}".format(e))
-            print("\nUNKOWN: That's it!")
+            print("\nUNKNOWN: diagnostic output only, no check performed")
             sys.exit(3)
+            
+        if not args.node:
+            raise ValueError("No node name (e.g. \'pmx\' or \'pve\') given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))  
             
         if args.list_vms:
             l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_vms()
             print("\nList of all VMs of node {0}:\n".format(args.node))
             for e in l:
                 print("* {0}".format(e))
-            print("\nUNKOWN: That's it!")
+            print("\nUNKNOWN: diagnostic output only, no check performed")
             sys.exit(3)
         
         if args.list_services:
@@ -429,11 +435,8 @@ def main():
             print("\nList of all Services on {0}:\n".format(args.host))
             for e in l:
                 print("* {0}".format(e))
-            print("\nUNKOWN: That's it!")
+            print("\nUNKNOWN: diagnostic output only, no check performed")
             sys.exit(3)
-            
-        if not args.node:
-            raise ValueError("No node name (e.g. \'pmx\' or \'pve\') given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))
     
         if args.mem_base_unit:
             if args.mem_base_unit not in MEM_BASE_UNITS:
@@ -482,7 +485,9 @@ def main():
     except KeyboardInterrupt:
         print("\nAbbruch durch Benutzer Ctrl+C")
     except Exception as e:
-        print("ERROR: {0}\nUNKOWN: plugin execution".format(e))
+        print("UNKNOWN: {0}".format(e))
+        if verbose >= 3:
+            traceback.print_exc(file=sys.stdout)
         sys.exit(3)
 
 
