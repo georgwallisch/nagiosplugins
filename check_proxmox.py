@@ -8,13 +8,13 @@ __author__ = "Georg Wallisch"
 __contact__ = "gw@phpco.de"
 __copyright__ = "Copyright © 2026 by Georg Wallisch"
 __credits__ = ["Georg Wallisch"]
-__date__ = "2026/12/11"
+__date__ = "2026/12/12"
 __deprecated__ = False
 __email__ =  "gw@phpco.de"
 __license__ = "open source software"
 __maintainer__ = "Georg Wallisch"
 __status__ = "beta"
-__version__ = "0.3"
+__version__ = "0.4"
 __doc__= "Proxmox PVE monitoring plugin"
 
 
@@ -339,7 +339,6 @@ class ProxmoxVM(Proxmox):
         _log.info('VM/CT %s (%s) not found!', self.vmname, self.vmid)
         return [nagiosplugin.Metric('vm_status', None)]
 
-
 class ProxmoxUpdates(Proxmox):
         
     def probe(self):
@@ -354,6 +353,39 @@ class ProxmoxUpdates(Proxmox):
         updates = total - optional          
         _log.info('Found %i updates (containing %i optional', total, optional)
         return [nagiosplugin.Metric('updates_total', total), nagiosplugin.Metric('updates_optional', optional), nagiosplugin.Metric('updates_normal', updates)]
+        
+class ProxmoxInventory(Proxmox):
+
+    def __init__(self, host, node, auth, expected, verify_ssl=False):
+        super().__init__(host, node, auth, verify_ssl)
+        self.expected = set(expected)
+        self.missing = set()
+        self.unexpected = set()
+
+    def probe(self):
+        node = self.proxmox.nodes(self.node)
+        found = set()
+        for kind in ('qemu', 'lxc'):
+            for s in getattr(node, kind).get():
+                found.add(s.get('name') or str(s['vmid']))
+        self.missing = self.expected - found
+        self.unexpected = found - self.expected
+        return [
+            nagiosplugin.Metric('vm_count', len(found), min=0, context='inv_count'),
+            nagiosplugin.Metric('vm_missing', len(self.missing), min=0, context='inv_missing'),
+            nagiosplugin.Metric('vm_unexpected', len(self.unexpected), min=0, context='inv_unexpected'),
+        ]
+
+class InventoryContext(nagiosplugin.Context):
+
+    def evaluate(self, metric, resource):
+        if self.name == 'inv_missing' and metric.value > 0:
+            return self.result_cls(nagiosplugin.Critical,
+                                   'missing: ' + ', '.join(sorted(resource.missing)), metric)
+        if self.name == 'inv_unexpected' and metric.value > 0:
+            return self.result_cls(nagiosplugin.Warn,
+                                   'unexpected: ' + ', '.join(sorted(resource.unexpected)), metric)
+        return self.result_cls(nagiosplugin.Ok, None, metric)
         
 def build_auth(args):
     if args.token_name:
@@ -393,6 +425,7 @@ def main():
         argp.add_argument('-i', '--vmid', metavar='VMID', help='Virtual machine or container ID (vmid) to check')
         argp.add_argument('-n', '--name', metavar='NAME', help='Virtual machine or container name to check')
         argp.add_argument('-a', '--updates', action='store_true', help='Check for updates')
+        argp.add_argument('-e', '--expect-vms', metavar='NAME[,NAME...]', help='Comma-separated names of expected VMs/containers: CRITICAL if one is missing, WARNING if an unknown one exists')
         argp.add_argument('--list-nodes', action='store_true', help='List all nodes')
         argp.add_argument('--list-vms', action='store_true', help='List all virtual machines or container on node')
         argp.add_argument('--list-services', action='store_true', help='List all services')
@@ -470,6 +503,14 @@ def main():
                 nagiosplugin.ScalarContext('updates_optional', warning='0'),
                 nagiosplugin.ScalarContext('updates_normal', critical='0'),
                 UpdatesSummary()
+            )
+        elif args.expect_vms:
+            expected = [n.strip() for n in args.expect_vms.split(',') if n.strip()]
+            check = nagiosplugin.Check(
+                ProxmoxInventory(args.host, args.node, auth, expected, args.verify_ssl),
+                NoopContext('inv_count'),
+                InventoryContext('inv_missing'),
+                InventoryContext('inv_unexpected')
             )
         elif args.name:
             _log.debug("VM Name is set to {0}".format(args.name))
