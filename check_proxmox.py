@@ -2,6 +2,12 @@
 # -*- coding: utf-8 -*-
 
 """ This is a monitoring plugin for Proxmox PVE
+
+Part of the gw nagio plugins:
+https://github.com/georgwallisch/nagiosplugins
+
+Copyright (c) 2026 Georg Wallisch
+License: MIT
 """
 
 __author__ = "Georg Wallisch"
@@ -11,7 +17,7 @@ __credits__ = ["Georg Wallisch"]
 __date__ = "2026/12/12"
 __deprecated__ = False
 __email__ =  "gw@phpco.de"
-__license__ = "open source software"
+__license__ = "MIT"
 __maintainer__ = "Georg Wallisch"
 __status__ = "beta"
 __version__ = "0.4"
