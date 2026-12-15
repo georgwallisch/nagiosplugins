@@ -140,12 +140,15 @@ check_proxmox.py -H HOST [-N NODE] [-u USER] (-T TOKENID [-X SECRET] | -p PASSWO
 | `-i`, `--vmid` | Status of the VM or container with this ID |
 | `-e`, `--expect-vms` | Inventory check. Comma-separated list of the expected VM and container names |
 | `-b`, `--sub-status` | Subscription status |
+| `--allow-no-subscription` | Treat status 'notfound' (no subscription) as OK |
 | `-a`, `--updates` | Pending apt updates |
 | `-t`, `--timeout` | Timeout in seconds. Default: 10 |
 | `-S`, `--verify-ssl` | Verify the TLS certificate. Off by default because Proxmox uses a self-signed certificate out of the box. |
 | `-v`, `--verbose` | Verbosity, up to four times. `-vvv` additionally prints a traceback on errors, `-vvvv` enables debug logging. |
 | `--list-nodes` | List all nodes of the host |
-| `--list-vms` | List all VMs and containers of the node |
+| `--list-guests` | List all guest (virtual machines or container) on node |
+| `--list-vms` | List all QEMU virtual machines on node |
+| `--list-lxc` | List all LXC containers on node |
 | `--list-services` | List all services of the node |
 | `-V`, `--version` | Print the version |
 
@@ -166,7 +169,7 @@ $PVE -i 100                    # VM or container by ID
 $PVE -e freepbx,3cx            # inventory: expected guests
 $PVE -b                        # subscription
 $PVE -a                        # pending updates
-$PVE --list-vms                # diagnostics
+$PVE --list-guests             # diagnostics
 ```
 
 ### Check results
@@ -286,6 +289,9 @@ object CheckCommand "check_proxmox" {
     }
     "--verify-ssl" = {
       set_if = "$proxmox_verify_ssl$"
+    }    
+    "--allow-no-subscription" = {
+      set_if = "$proxmox_nosub_ok$"
     }
   }
 }

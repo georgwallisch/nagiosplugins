@@ -20,7 +20,7 @@ __email__ =  "gw@phpco.de"
 __license__ = "MIT"
 __maintainer__ = "Georg Wallisch"
 __status__ = "beta"
-__version__ = "0.4"
+__version__ = "0.5"
 __doc__= "Proxmox PVE monitoring plugin"
 
 
@@ -202,13 +202,44 @@ class MemorySummary(nagiosplugin.Summary):
     
         return "No memory data"
 
+SUBSCRIPTION_STATES = {
+    'active':    (nagiosplugin.Ok,       'Subscription is active'),
+    'new':       (nagiosplugin.Warn,     'Subscription key entered but not yet activated'),
+    'notfound':  (nagiosplugin.Warn,     'No subscription found'),
+    'invalid':   (nagiosplugin.Critical, 'Subscription key is invalid'),
+    'expired':   (nagiosplugin.Critical, 'Subscription has expired'),
+    'suspended': (nagiosplugin.Critical, 'Subscription is suspended'),
+}
+
+class SubscriptionContext(nagiosplugin.Context):
+
+    def __init__(self, name, allow_none=False):
+        super().__init__(name)
+        self.allow_none = allow_none
+
+    def evaluate(self, metric, resource):
+        status = metric.value
+        if status is None:
+            self.fmt_metric = 'No subscription data'
+            return self.result_cls(nagiosplugin.Unknown, None, metric)
+
+        state, text = SUBSCRIPTION_STATES.get(
+            status, (nagiosplugin.Unknown, "Unknown subscription status '{0}'".format(status)))
+
+        if status == 'notfound' and self.allow_none:
+            state = nagiosplugin.Ok
+
+        self.fmt_metric = text
+        return self.result_cls(state, None, metric)
+
 
 class Proxmox(nagiosplugin.Resource):
     
     def __init__(self, host, node, auth, verify_ssl=False):
         self.host = host
-        self.node = node
+        self.node = node                
         self.verify_ssl = verify_ssl
+        self._guests = None
         _log.debug('Host: %s', host)
         _log.debug('Node: %s', node)
         _log.debug('Auth: %s', 'token' if 'token_name' in auth else 'password')
@@ -224,19 +255,54 @@ class Proxmox(nagiosplugin.Resource):
     def name(self):
         return 'PVE NODE'
         
+    @property
+    def guests(self):
+        """Dict: vmid -> {'name': ..., 'kind': 'qemu'|'lxc', 'status': ...}"""
+        if self._guests is None:
+            guests = {}
+            node = self.proxmox.nodes(self.node)
+            for kind in ('qemu', 'lxc'):
+                for s in getattr(node, kind).get():
+                    guests[s['vmid']] = {
+                        'name': s.get('name'),
+                        'kind': kind,
+                        'status': s.get('status'),
+                    }
+            self._guests = guests
+        return self._guests
+        
+    def find_guest(self, name=None, vmid=None):
+        """Return the vmid of a guest (name takes precedence), or None if not found."""
+        if name is not None:
+            matches = [i for i, g in self.guests.items() if g['name'] == name]
+            if len(matches) > 1:
+                raise ValueError("Guest name '{0}' is not unique (IDs: {1}), use the ID instead".format(
+                    name, ', '.join(str(i) for i in sorted(matches))))
+            return matches[0] if matches else None
+        if vmid is not None:
+            return vmid if vmid in self.guests else None
+        return None
+       
     def list_nodes(self):
         nodes = []
         for s in self.proxmox.nodes.get():
             nodes.append(s['node'])
         return nodes
                         
+    def _format_guests(self, kind=None):
+        """Formatted lines for all guests, optionally only of one kind ('qemu' or 'lxc')."""
+        return ["{0} ({1}, {2})".format(g['name'] or '(unnamed)', i, g['kind'])
+                for i, g in sorted(self.guests.items())
+                if kind is None or g['kind'] == kind]
+
+    def list_guests(self):
+        return self._format_guests()
+
     def list_vms(self):
-        vms = []
-        node = self.proxmox.nodes(self.node)
-        for kind in ('qemu', 'lxc'):
-            for s in getattr(node, kind).get():
-                vms.append("{0} ({1}, {2})".format(s.get('name'), s['vmid'], kind))
-        return vms
+        return self._format_guests('qemu')
+
+    def list_lxc(self):
+        return self._format_guests('lxc')
         
     def list_services(self):
         services = []
@@ -344,20 +410,12 @@ class ProxmoxVM(Proxmox):
         return 'PVE GUEST'
         
     def probe(self):
-        _log.info('Checking status of VM/CT %s (%s) on node: %s', self.vmname, self.vmid, self.node)
-        node = self.proxmox.nodes(self.node)
-        for kind in ('qemu', 'lxc'):
-            for s in getattr(node, kind).get():
-                _log.debug('Checking %s %s (%i): %s', kind, s.get('name'), s['vmid'], s['status'])
-                if self.vmname is not None and s.get('name') == self.vmname:
-                    _log.debug('Status of %s %s is %s', kind, s['name'], s['status'])
-                    return [nagiosplugin.Metric('vm_status', s['status'])]
-                elif self.vmid is not None and s['vmid'] == self.vmid:
-                    _log.debug('Status of %s %i is %s', kind, s['vmid'], s['status'])
-                    return [nagiosplugin.Metric('vm_status', s['status'])]
-        _log.info('VM/CT %s (%s) not found!', self.vmname, self.vmid)
-        return [nagiosplugin.Metric('vm_status', None)]
-
+        vmid = self.find_guest(name=self.vmname, vmid=self.vmid)
+        if vmid is None:
+            _log.info('Guest %s (%s) not found!', self.vmname, self.vmid)
+            return [nagiosplugin.Metric('vm_status', None)]
+        return [nagiosplugin.Metric('vm_status', self.guests[vmid]['status'])]
+        
 class ProxmoxUpdates(Proxmox):
     
     @property
@@ -378,27 +436,23 @@ class ProxmoxUpdates(Proxmox):
         return [nagiosplugin.Metric('updates_total', total), nagiosplugin.Metric('updates_optional', optional), nagiosplugin.Metric('updates_normal', updates)]
         
 class ProxmoxInventory(Proxmox):
-    
-    @property
-    def name(self):
-        return 'PVE INVENTORY'
 
     def __init__(self, host, node, auth, expected, verify_ssl=False):
         super().__init__(host, node, auth, verify_ssl)
         self.expected = set(expected)
         self.missing = set()
         self.unexpected = set()
+    
+    @property
+    def name(self):
+        return 'PVE INVENTORY'
 
     def probe(self):
-        node = self.proxmox.nodes(self.node)
-        found = set()
-        for kind in ('qemu', 'lxc'):
-            for s in getattr(node, kind).get():
-                found.add(s.get('name') or str(s['vmid']))
+        found = {g['name'] or str(i) for i, g in self.guests.items()}
         self.missing = self.expected - found
         self.unexpected = found - self.expected
         return [
-            nagiosplugin.Metric('vm_count', len(found), min=0, context='inv_count'),
+            nagiosplugin.Metric('vm_count', len(self.guests), min=0, context='inv_count'),
             nagiosplugin.Metric('vm_missing', len(self.missing), min=0, context='inv_missing'),
             nagiosplugin.Metric('vm_unexpected', len(self.unexpected), min=0, context='inv_unexpected'),
         ]
@@ -448,13 +502,16 @@ def main():
         argp.add_argument('-S', '--verify-ssl', action='store_true', help='Only use if you have set up valid SSL certificates')
         argp.add_argument('-s', '--service', metavar='NAME', help='Check status of SERVICE')
         argp.add_argument('-b', '--sub-status', action='store_true', help='Check Proxmox subscription status')
+        argp.add_argument('--allow-no-subscription', action='store_true', help="Treat status 'notfound' (no subscription) as OK")
         argp.add_argument('-v', '--verbose', action='count', default=0, help='increase output verbosity (use up to 4 times)')
         argp.add_argument('-i', '--vmid', metavar='VMID', help='Virtual machine or container ID (vmid) to check')
         argp.add_argument('-n', '--name', metavar='NAME', help='Virtual machine or container name to check')
         argp.add_argument('-a', '--updates', action='store_true', help='Check for updates')
         argp.add_argument('-e', '--expect-vms', metavar='NAME[,NAME...]', help='Comma-separated names of expected VMs/containers: CRITICAL if one is missing, WARNING if an unknown one exists')
         argp.add_argument('--list-nodes', action='store_true', help='List all nodes')
-        argp.add_argument('--list-vms', action='store_true', help='List all virtual machines or container on node')
+        argp.add_argument('--list-guests', action='store_true', help='List all guest (virtual machines or container) on node')
+        argp.add_argument('--list-vms', action='store_true', help='List all QEMU virtual machines on node')
+        argp.add_argument('--list-lxc', action='store_true', help='List all LXC containers on node')
         argp.add_argument('--list-services', action='store_true', help='List all services')
         argp.add_argument('-V', '--version', action='version', version=__version__)
 
@@ -471,33 +528,29 @@ def main():
 
         auth = build_auth(args)
             
-        if args.list_nodes:
-            l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_nodes()
-            print("\nList of all nodes on {0}:\n".format(args.host))
-            for e in l:
+        listings = [
+            (args.list_nodes,    'list_nodes',    "all nodes on {0}".format(args.host)),
+            (args.list_guests,   'list_guests',   "all guests (VMs and containers) of node {0}".format(args.node)),
+            (args.list_vms,      'list_vms',      "all QEMU VMs of node {0}".format(args.node)),
+            (args.list_lxc,      'list_lxc',      "all LXC containers of node {0}".format(args.node)),
+            (args.list_services, 'list_services', "all services of node {0}".format(args.node)),
+        ]
+
+        for enabled, method, title in listings:
+            if not enabled:
+                continue
+            if method != 'list_nodes' and not args.node:
+                raise ValueError("No node name given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))
+            items = getattr(Proxmox(args.host, args.node, auth, args.verify_ssl), method)()
+            print("\nList of {0}:\n".format(title))
+            for e in items:
                 print("* {0}".format(e))
             print("\nUNKNOWN: diagnostic output only, no check performed")
             sys.exit(3)
             
         if not args.node:
-            raise ValueError("No node name (e.g. \'pmx\' or \'pve\') given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))  
-            
-        if args.list_vms:
-            l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_vms()
-            print("\nList of all VMs of node {0}:\n".format(args.node))
-            for e in l:
-                print("* {0}".format(e))
-            print("\nUNKNOWN: diagnostic output only, no check performed")
-            sys.exit(3)
-        
-        if args.list_services:
-            l = Proxmox(args.host, args.node, auth, args.verify_ssl).list_services()
-            print("\nList of all Services on {0}:\n".format(args.host))
-            for e in l:
-                print("* {0}".format(e))
-            print("\nUNKNOWN: diagnostic output only, no check performed")
-            sys.exit(3)
-    
+            raise ValueError("No node name (e.g. \'pmx\' or \'pve\') given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))
+          
         if args.mem_base_unit:
             if args.mem_base_unit not in MEM_BASE_UNITS:
                 raise ValueError("Invalid memory base unit '{0}', valid: {1}".format(args.mem_base_unit, ', '.join(MEM_BASE_UNITS)))
@@ -522,7 +575,7 @@ def main():
                 NoopContext('mem_max')
             )
         elif args.sub_status:
-            check = nagiosplugin.Check(ProxmoxSubscription(args.host, args.node, auth, args.verify_ssl), ProxmoxContext('subscription_status'))
+            check = nagiosplugin.Check(ProxmoxSubscription(args.host, args.node, auth, args.verify_ssl), SubscriptionContext('subscription_status', args.allow_no_subscription))
         elif args.updates:
             check = nagiosplugin.Check(
                 ProxmoxUpdates(args.host, args.node, auth, args.verify_ssl),
