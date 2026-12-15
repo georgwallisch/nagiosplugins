@@ -76,11 +76,11 @@ class ProxmoxContext(nagiosplugin.Context):
                 return self.result_cls(nagiosplugin.Critical, None, metric)
         elif self.name == 'vm_status':
             if metric.value is not None:
-                self.fmt_metric = 'VM Status is ' + metric.value
-                _log.debug('VM is seems to be ' + metric.value)
+                self.fmt_metric = 'Guest Status is ' + metric.value
+                _log.debug('Guest seems to be ' + metric.value)
             else:
-                self.fmt_metric = 'VM not found!'
-                _log.debug('VM not found!')         
+                self.fmt_metric = 'Guest not found!'
+                _log.debug('Guest not found!')         
             if metric.value == 'running':
                 return self.result_cls(nagiosplugin.Ok, None, metric)
             elif metric.value == 'stopped':
@@ -131,18 +131,16 @@ class NoopContext(nagiosplugin.Context):
         )
         
 
+def _plural(n, word):
+    return "{0} {1}{2}".format(n, word, '' if n == 1 else 's')
+
+
 class UpdatesSummary(nagiosplugin.Summary):
 
     def ok(self, results):
         return self._build(results)
 
-    def warning(self, results):
-        return self._build(results)
-
-    def critical(self, results):
-        return self._build(results)
-
-    def unknown(self, results):
+    def problem(self, results):
         return self._build(results)
 
     def _build(self, results):
@@ -161,12 +159,14 @@ class UpdatesSummary(nagiosplugin.Summary):
         if total is None:
             return "No update data"
 
-        # Logik:
-        if normal and normal > 0:
-            return f"{normal} normal updates available ({total} total)"
+        if normal:
+            msg = "{0} available".format(_plural(normal, 'normal update'))
+            if optional:
+                msg += " (+ {0} optional)".format(optional)
+            return msg
 
-        if optional and optional > 0:
-            return f"{optional} optional updates available ({total} total)"
+        if optional:
+            return "{0} available".format(_plural(optional, 'optional update'))
 
         return "System up to date"
         
@@ -175,13 +175,7 @@ class MemorySummary(nagiosplugin.Summary):
     def ok(self, results):
         return self._build(results)
 
-    def warning(self, results):
-        return self._build(results)
-
-    def critical(self, results):
-        return self._build(results)
-
-    def unknown(self, results):
+    def problem(self, results):
         return self._build(results)
 
     def _build(self, results):
@@ -197,7 +191,6 @@ class MemorySummary(nagiosplugin.Summary):
             elif r.metric.name == 'ram_max':
                 maxmem = r.metric.value
     
-        # 👉 fallback: wenn rate fehlt, aber used/max da sind
         if rate is None and used is not None and maxmem:
             rate = used / maxmem * 100
     
@@ -225,7 +218,11 @@ class Proxmox(nagiosplugin.Resource):
             self.proxmox = ProxmoxAPI(host, verify_ssl=verify_ssl, **auth)
         except Exception as e:
             print("ProxmoxAPI error: {0}".format(e))
-            raise
+            raise          
+                    
+    @property
+    def name(self):
+        return 'PVE NODE'
         
     def list_nodes(self):
         nodes = []
@@ -262,6 +259,10 @@ class ProxmoxService(Proxmox):
         self.service = service
         super().__init__(host, node, auth, verify_ssl)
         
+    @property
+    def name(self):
+        return 'PVE SERVICE'     
+        
     def probe(self):
         _log.info('Checking status of service: %s', self.service)
         for s in self.proxmox.nodes(self.node).services.get():
@@ -273,6 +274,10 @@ class ProxmoxService(Proxmox):
 
 
 class ProxmoxMemoryUsage(Proxmox):
+    
+    @property
+    def name(self):
+        return 'PVE MEMORY USAGE'
       
     def probe(self):
         for i in self.proxmox.cluster.resources.get():
@@ -316,6 +321,10 @@ class ProxmoxMemoryUsage(Proxmox):
          
         
 class ProxmoxSubscription(Proxmox):
+    
+    @property
+    def name(self):
+        return 'PVE SUBSCRIPTION'
         
     def probe(self):
         _log.info('Checking subscription status of node: %s', self.node)
@@ -329,6 +338,10 @@ class ProxmoxVM(Proxmox):
         super().__init__(host, node, auth, verify_ssl)
         self.vmname = vmname
         self.vmid = int(vmid) if vmid is not None else None
+        
+    @property
+    def name(self):
+        return 'PVE GUEST'
         
     def probe(self):
         _log.info('Checking status of VM/CT %s (%s) on node: %s', self.vmname, self.vmid, self.node)
@@ -346,6 +359,10 @@ class ProxmoxVM(Proxmox):
         return [nagiosplugin.Metric('vm_status', None)]
 
 class ProxmoxUpdates(Proxmox):
+    
+    @property
+    def name(self):
+        return 'PVE UPDATES'
         
     def probe(self):
         _log.info('Checking apt/updates of node: %s', self.node)
@@ -361,6 +378,10 @@ class ProxmoxUpdates(Proxmox):
         return [nagiosplugin.Metric('updates_total', total), nagiosplugin.Metric('updates_optional', optional), nagiosplugin.Metric('updates_normal', updates)]
         
 class ProxmoxInventory(Proxmox):
+    
+    @property
+    def name(self):
+        return 'PVE INVENTORY'
 
     def __init__(self, host, node, auth, expected, verify_ssl=False):
         super().__init__(host, node, auth, verify_ssl)
