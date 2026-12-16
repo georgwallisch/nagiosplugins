@@ -14,13 +14,13 @@ __author__ = "Georg Wallisch"
 __contact__ = "gw@phpco.de"
 __copyright__ = "Copyright © 2026 by Georg Wallisch"
 __credits__ = ["Georg Wallisch"]
-__date__ = "2026/12/12"
+__date__ = "2026/12/15"
 __deprecated__ = False
 __email__ =  "gw@phpco.de"
 __license__ = "MIT"
 __maintainer__ = "Georg Wallisch"
 __status__ = "beta"
-__version__ = "0.5"
+__version__ = "0.6"
 __doc__= "Proxmox PVE monitoring plugin"
 
 
@@ -37,9 +37,18 @@ logging.basicConfig(stream=sys.stdout) #, encoding='utf-8'
 _log = logging.getLogger(__name__)
 LOG_LEVELS = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"]
 
-MEM_BASE_UNITS = {'B': 1, 'KiB': 1024, 'MiB': 1048576, 'GiB': 1073741824, 'TiB': 1099511627776, 'KB': 1000, 'MB': 1000000, 'GB': 1000000000, 'TB': 1000000000000}
-MEM_BASE_UNIT = 'B'
+BASE_UNITS = {'B': 1, 'KiB': 1024, 'MiB': 1048576, 'GiB': 1073741824, 'TiB': 1099511627776, 'KB': 1000, 'MB': 1000000, 'GB': 1000000000, 'TB': 1000000000000}
+BASE_UNIT = 'B'
 DEFAULT_TIMEOUT = 10
+
+SUBSCRIPTION_STATES = {
+    'active':    (nagiosplugin.Ok,       'Subscription is active'),
+    'new':       (nagiosplugin.Warn,     'Subscription key entered but not yet activated'),
+    'notfound':  (nagiosplugin.Warn,     'No subscription found'),
+    'invalid':   (nagiosplugin.Critical, 'Subscription key is invalid'),
+    'expired':   (nagiosplugin.Critical, 'Subscription has expired'),
+    'suspended': (nagiosplugin.Critical, 'Subscription is suspended'),
+}
 
 class ProxmoxContext(nagiosplugin.Context):
 
@@ -50,14 +59,7 @@ class ProxmoxContext(nagiosplugin.Context):
         
         if metric.value is None:
             _log.debug('Metric value is NONE!')
-            return self.result_cls(nagiosplugin.Unknown, None, metric)
-        elif self.name == 'subscription_status':
-            self.fmt_metric = 'Subscription Status is ' + metric.value
-            _log.debug('Subscription seems to be %s',metric.value)
-            if metric.value == "active":            
-                return self.result_cls(nagiosplugin.Ok, None, metric)
-            else:
-                return self.result_cls(nagiosplugin.Warn, None, metric)         
+            return self.result_cls(nagiosplugin.Unknown, None, metric)    
         elif self.name == 'node_status':
             self.fmt_metric = 'Node Status'
             if metric.value == 1:
@@ -90,36 +92,6 @@ class ProxmoxContext(nagiosplugin.Context):
             
         _log.debug('Dunno what metric is all about?!')
         return self.result_cls(nagiosplugin.Unknown, None, metric)
-
-
-class ProxmoxMemoryContext(nagiosplugin.ScalarContext):
-
-    def evaluate(self, metric, resource):
-        value = metric.value
-
-        if value is None:
-            return self.result_cls(nagiosplugin.Unknown, "No data", metric)
-
-        if value not in self.critical:
-            return self.result_cls(
-                nagiosplugin.Critical,
-                f"RAM usage critical: {value:.2f}%",
-                metric
-            )
-
-        if value not in self.warning:
-            return self.result_cls(
-                nagiosplugin.Warn,
-                f"RAM usage warning: {value:.2f}%",
-                metric
-            )
-
-        return self.result_cls(
-            nagiosplugin.Ok,
-            f"RAM usage OK: {value:.2f}%",
-            metric
-        )     
-
 
 class NoopContext(nagiosplugin.Context):
     
@@ -170,8 +142,31 @@ class UpdatesSummary(nagiosplugin.Summary):
 
         return "System up to date"
         
-class MemorySummary(nagiosplugin.Summary):
-    
+class UsageContext(nagiosplugin.ScalarContext):
+
+    def __init__(self, name, warning=None, critical=None, label='Usage'):
+        super().__init__(name, warning, critical)
+        self.label = label
+
+    def evaluate(self, metric, resource):
+        value = metric.value
+        if value is None:
+            return self.result_cls(nagiosplugin.Unknown, "No data", metric)
+        if value not in self.critical:
+            return self.result_cls(nagiosplugin.Critical, f"{self.label} critical: {value:.1f}%", metric)
+        if value not in self.warning:
+            return self.result_cls(nagiosplugin.Warn, f"{self.label} warning: {value:.1f}%", metric)
+        return self.result_cls(nagiosplugin.Ok, f"{self.label} OK: {value:.1f}%", metric)
+
+
+class UsageSummary(nagiosplugin.Summary):
+
+    def __init__(self, label, pct_name, used_name=None, max_name=None):
+        self.label = label
+        self.pct_name = pct_name
+        self.used_name = used_name
+        self.max_name = max_name
+
     def ok(self, results):
         return self._build(results)
 
@@ -179,37 +174,16 @@ class MemorySummary(nagiosplugin.Summary):
         return self._build(results)
 
     def _build(self, results):
-        rate = None
-        used = None
-        maxmem = None
-    
-        for r in results:
-            if r.metric.name == 'ram_pct':
-                rate = r.metric.value
-            elif r.metric.name == 'ram_used':
-                used = r.metric.value
-            elif r.metric.name == 'ram_max':
-                maxmem = r.metric.value
-    
-        if rate is None and used is not None and maxmem:
-            rate = used / maxmem * 100
-    
-        if rate is not None and used is not None and maxmem is not None:
-            return f"RAM usage: {rate:.2f}% ({used} / {maxmem} {MEM_BASE_UNIT})"
-    
-        if rate is not None:
-            return f"RAM usage: {rate:.2f}%"
-    
-        return "No memory data"
+        values = {r.metric.name: r.metric.value for r in results}
+        rate = values.get(self.pct_name)
+        used = values.get(self.used_name)
+        total = values.get(self.max_name)
 
-SUBSCRIPTION_STATES = {
-    'active':    (nagiosplugin.Ok,       'Subscription is active'),
-    'new':       (nagiosplugin.Warn,     'Subscription key entered but not yet activated'),
-    'notfound':  (nagiosplugin.Warn,     'No subscription found'),
-    'invalid':   (nagiosplugin.Critical, 'Subscription key is invalid'),
-    'expired':   (nagiosplugin.Critical, 'Subscription has expired'),
-    'suspended': (nagiosplugin.Critical, 'Subscription is suspended'),
-}
+        if rate is None:
+            return "No {0} data".format(self.label.lower())
+        if used is not None and total is not None:
+            return "{0}: {1:.1f}% ({2} / {3} {4})".format(self.label, rate, used, total, BASE_UNIT)
+        return "{0}: {1:.1f}%".format(self.label, rate)
 
 class SubscriptionContext(nagiosplugin.Context):
 
@@ -243,14 +217,10 @@ class Proxmox(nagiosplugin.Resource):
         _log.debug('Host: %s', host)
         _log.debug('Node: %s', node)
         _log.debug('Auth: %s', 'token' if 'token_name' in auth else 'password')
-        try:
-            if not verify_ssl:
-                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            self.proxmox = ProxmoxAPI(host, verify_ssl=verify_ssl, **auth)
-        except Exception as e:
-            print("ProxmoxAPI error: {0}".format(e))
-            raise          
-                    
+        if not verify_ssl:
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        self.proxmox = ProxmoxAPI(host, verify_ssl=verify_ssl, **auth)
+
     @property
     def name(self):
         return 'PVE NODE'
@@ -338,54 +308,60 @@ class ProxmoxService(Proxmox):
         _log.debug('Service %s not found!', self.service)
         return [nagiosplugin.Metric('service_status', None)]        
 
-
-class ProxmoxMemoryUsage(Proxmox):
+def scale(value):
+    """Value in the selected base unit (option -B)."""
+    base = BASE_UNITS[BASE_UNIT]
+    return round(value / base, 2 if base > 1 else None)
     
+class ProxmoxMemoryUsage(Proxmox):
+
     @property
     def name(self):
-        return 'PVE MEMORY USAGE'
-      
+        return 'PVE MEMORY'
+
     def probe(self):
         for i in self.proxmox.cluster.resources.get():
-            if i['type'] == "node":
-                _log.debug('Getting node: %s', i['node'])
-                if i['node'] == self.node:
-                    base = MEM_BASE_UNITS[MEM_BASE_UNIT]
-                    _log.debug('Memory raw value: %i', i['mem'])
-                    _log.debug('Memory max value: %i', i['maxmem'])
-                    prec = 2 if base > 1 else 0
-                    mem = round(i['mem'] / base, prec)
-                    pct = round(i['mem'] / i['maxmem'] * 100, 1)
-                    maxmem = round(i['maxmem'] / base, prec)
-                    _log.debug('Memory rate is: %f', pct)
-                    
-                    yield nagiosplugin.Metric(
-                        'ram_pct',
-                        pct,
-                        uom='%',
-                        min=0,
-                        max=100,
-                        context='mem_usage_rate'
-                    )
-                    
-                    yield nagiosplugin.Metric(
-                        'ram_used',
-                        mem,
-                        uom=MEM_BASE_UNIT,
-                        min=0,
-                        max=maxmem,
-                        context='mem_usage_total'
-                    )
-                    
-                    yield nagiosplugin.Metric(
-                        'ram_max',
-                        maxmem,
-                        uom=MEM_BASE_UNIT,
-                        min=0,
-                        context='mem_max'
-                    )
-         
-        
+            if i['type'] == 'node' and i['node'] == self.node:
+                _log.debug('Memory raw values: mem=%i maxmem=%i', i['mem'], i['maxmem'])
+                yield nagiosplugin.Metric('ram_pct', round(i['mem'] / i['maxmem'] * 100, 1),
+                                          uom='%', min=0, max=100, context='mem_usage_rate')
+                yield nagiosplugin.Metric('ram_used', scale(i['mem']), uom=BASE_UNIT,
+                                          min=0, max=scale(i['maxmem']), context='mem_usage_total')
+                yield nagiosplugin.Metric('ram_max', scale(i['maxmem']), uom=BASE_UNIT,
+                                          min=0, context='mem_max')
+
+class ProxmoxDiskUsage(Proxmox):
+
+    @property
+    def name(self):
+        return 'PVE DISK'
+
+    def probe(self):
+        rootfs = self.proxmox.nodes(self.node).status.get()['rootfs']
+        used, total = rootfs['used'], rootfs['total']
+        _log.debug('Rootfs raw values: used=%i total=%i', used, total)
+
+        yield nagiosplugin.Metric('disk_pct', round(used / total * 100, 1),
+                                  uom='%', min=0, max=100, context='disk_usage_rate')
+        yield nagiosplugin.Metric('disk_used', scale(used), uom=BASE_UNIT,
+                                  min=0, max=scale(total), context='disk_usage_total')
+        yield nagiosplugin.Metric('disk_max', scale(total), uom=BASE_UNIT,
+                                  min=0, context='disk_max')
+
+class ProxmoxCpuUsage(Proxmox):
+
+    @property
+    def name(self):
+        return 'PVE CPU'
+
+    def probe(self):
+        status = self.proxmox.nodes(self.node).status.get()
+        yield nagiosplugin.Metric('cpu_pct', round(status['cpu'] * 100, 1),
+                                  uom='%', min=0, max=100, context='cpu_usage_rate')
+        # the load average is only delivered as performance data (for the graphs)
+        for label, value in zip(('load1', 'load5', 'load15'), status.get('loadavg', [])):
+            yield nagiosplugin.Metric(label, float(value), min=0, context='cpu_load')
+       
 class ProxmoxSubscription(Proxmox):
     
     @property
@@ -468,6 +444,11 @@ class InventoryContext(nagiosplugin.Context):
                                    'unexpected: ' + ', '.join(sorted(resource.unexpected)), metric)
         return self.result_cls(nagiosplugin.Ok, None, metric)
         
+class NagiosArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        print("UNKNOWN: {0}".format(message))
+        sys.exit(3)
+        
 def build_auth(args):
     if args.token_name:
         token_value = args.token_value or os.environ.get('PVE_TOKEN_VALUE')
@@ -477,15 +458,16 @@ def build_auth(args):
     password = args.password or os.environ.get('PVE_PASSWORD')
     if password:
         return {'user': args.username, 'password': password}
-    raise ValueError('Either --token-name (+ token value) or --password is required')
+    raise ValueError('Either --token-name (+ token value) or --password is required')  
+    
 
 @nagiosplugin.guarded
 def main():
     verbose = 0
-    global MEM_BASE_UNIT
+    global BASE_UNIT
     
     try:        
-        argp = argparse.ArgumentParser(description=__doc__)
+        argp = NagiosArgumentParser(description=__doc__)
         
         argp.add_argument('-H', '--host', metavar='ADDRESS', required=True, help='Proxmox host name or IP Address')
         argp.add_argument('-N', '--node', metavar='NODENAME', help='Proxmox node name (e.g. \'pmx\' or \'pve\')')
@@ -495,7 +477,10 @@ def main():
         argp.add_argument('-X', '--token-value', metavar='SECRET', help='API token secret. Note: a secret passed on the command line is visible in the process list (ps); prefer the environment variable PVE_TOKEN_VALUE.')
         argp.add_argument('-m', '--mem-usage', action='store_true', help='Check memory usage of NODE as percentage')
         argp.add_argument('-M', '--mem-usage-total', action='store_true', help='Check memory usage of NODE as absolute value')
-        argp.add_argument('-B', '--mem-base-unit', metavar='BASEUNIT', help="Memory base unit. Possible values are {0} (default: {1})".format(', '.join(MEM_BASE_UNITS), MEM_BASE_UNIT))
+        argp.add_argument('-B', '--base-unit', metavar='BASEUNIT', help="Base unit for absolute memory and disk values. Possible values are {0} (default: {1})".format(', '.join(BASE_UNITS), BASE_UNIT))
+        argp.add_argument('-d', '--disk-usage', action='store_true', help='Check usage of the root filesystem of NODE as percentage')
+        argp.add_argument('-D', '--disk-usage-total', action='store_true', help='Check usage of the root filesystem of NODE as absolute value')
+        argp.add_argument('-C', '--cpu-usage', action='store_true', help='Check CPU usage of NODE as percentage')
         argp.add_argument('-w', '--warning', metavar='RANGE', default='', help='Return warning if value is outside RANGE')
         argp.add_argument('-c', '--critical', metavar='RANGE', default='', help='return critical if value is outside RANGE')
         argp.add_argument('-t', '--timeout', metavar='SECONDS', type=int, default=DEFAULT_TIMEOUT, help="Seconds before connection times out (default: {0})".format(DEFAULT_TIMEOUT))
@@ -509,7 +494,7 @@ def main():
         argp.add_argument('-a', '--updates', action='store_true', help='Check for updates')
         argp.add_argument('-e', '--expect-vms', metavar='NAME[,NAME...]', help='Comma-separated names of expected VMs/containers: CRITICAL if one is missing, WARNING if an unknown one exists')
         argp.add_argument('--list-nodes', action='store_true', help='List all nodes')
-        argp.add_argument('--list-guests', action='store_true', help='List all guest (virtual machines or container) on node')
+        argp.add_argument('--list-guests', action='store_true', help='List all guests (virtual machines or container) on node')
         argp.add_argument('--list-vms', action='store_true', help='List all QEMU virtual machines on node')
         argp.add_argument('--list-lxc', action='store_true', help='List all LXC containers on node')
         argp.add_argument('--list-services', action='store_true', help='List all services')
@@ -551,21 +536,21 @@ def main():
         if not args.node:
             raise ValueError("No node name (e.g. \'pmx\' or \'pve\') given. Use option '--list-nodes' to get a list of all nodes on host {0}".format(args.host))
           
-        if args.mem_base_unit:
-            if args.mem_base_unit not in MEM_BASE_UNITS:
-                raise ValueError("Invalid memory base unit '{0}', valid: {1}".format(args.mem_base_unit, ', '.join(MEM_BASE_UNITS)))
-            MEM_BASE_UNIT = args.mem_base_unit
-            _log.info("MEM_BASE_UNIT set to %s", MEM_BASE_UNIT)          
+        if args.base_unit:
+            if args.base_unit not in BASE_UNITS:
+                raise ValueError("Invalid base unit '{0}', valid: {1}".format(args.base_unit, ', '.join(BASE_UNITS)))
+            BASE_UNIT = args.base_unit
+            _log.info("BASE_UNIT set to %s", BASE_UNIT)          
     
         if args.service:
             check = nagiosplugin.Check(ProxmoxService(args.host, args.node, auth, args.service, args.verify_ssl), ProxmoxContext('service_status'))
         elif args.mem_usage:
             check = nagiosplugin.Check(
-                ProxmoxMemoryUsage(args.host, args.node, auth, args.verify_ssl),                
-                ProxmoxMemoryContext('mem_usage_rate', args.warning, args.critical),
+                ProxmoxMemoryUsage(args.host, args.node, auth, args.verify_ssl),
+                UsageContext('mem_usage_rate', args.warning, args.critical, label='RAM usage'),
                 NoopContext('mem_usage_total'),
                 NoopContext('mem_max'),
-                MemorySummary()
+                UsageSummary('RAM usage', 'ram_pct', 'ram_used', 'ram_max')
             )
         elif args.mem_usage_total:
             check = nagiosplugin.Check(
@@ -573,6 +558,28 @@ def main():
                 nagiosplugin.ScalarContext('mem_usage_total', args.warning, args.critical),
                 NoopContext('mem_usage_rate'),
                 NoopContext('mem_max')
+            )
+        elif args.disk_usage:
+            check = nagiosplugin.Check(
+                ProxmoxDiskUsage(args.host, args.node, auth, args.verify_ssl),
+                UsageContext('disk_usage_rate', args.warning, args.critical, label='Disk usage'),
+                NoopContext('disk_usage_total'),
+                NoopContext('disk_max'),
+                UsageSummary('Disk usage', 'disk_pct', 'disk_used', 'disk_max')
+            )
+        elif args.disk_usage_total:
+            check = nagiosplugin.Check(
+                ProxmoxDiskUsage(args.host, args.node, auth, args.verify_ssl),
+                nagiosplugin.ScalarContext('disk_usage_total', args.warning, args.critical),
+                NoopContext('disk_usage_rate'),
+                NoopContext('disk_max')
+            )
+        elif args.cpu_usage:
+            check = nagiosplugin.Check(
+                ProxmoxCpuUsage(args.host, args.node, auth, args.verify_ssl),
+                UsageContext('cpu_usage_rate', args.warning, args.critical, label='CPU usage'),
+                NoopContext('cpu_load'),
+                UsageSummary('CPU usage', 'cpu_pct')
             )
         elif args.sub_status:
             check = nagiosplugin.Check(ProxmoxSubscription(args.host, args.node, auth, args.verify_ssl), SubscriptionContext('subscription_status', args.allow_no_subscription))

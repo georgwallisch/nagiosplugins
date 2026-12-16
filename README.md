@@ -2,20 +2,22 @@
 
 A Nagios / Icinga monitoring plugin for [Proxmox VE](https://www.proxmox.com/en/proxmox-virtual-environment), written in Python. It talks to the Proxmox API and works with Icinga 2, Icinga 1, Nagios and anything else that runs Nagios-compatible plugins.
 
-**Status:** beta (version 0.4)
+**Status:** beta (version 0.6)
 
 ## Features
 
 - Node online status
 - Memory usage of a node, as percentage or as absolute value (selectable base unit)
+- Disk usage of the root filesystem of a node, as percentage or as absolute value
+- CPU usage of a node (the load average is delivered as performance data)
 - Status of a Proxmox service (e.g. `pveproxy`, `pvedaemon`)
 - Status of a single VM **or LXC container**, selected by name or ID
 - Inventory check: compares the guests on a node with a list of expected guests (missing guest = CRITICAL, unknown guest = WARNING)
-- Subscription status
+- Subscription status with graded severity, and an option for hosts without a subscription
 - Pending apt updates
 - Authentication with an **API token** (recommended) or with user and password
 - Nagios-compliant exit codes and performance data
-- Diagnostic modes to list nodes, guests and services (useful for setup)
+- Diagnostic modes to list nodes, guests (all, only QEMU VMs or only LXC containers) and services, useful for setup
 
 ## Requirements
 
@@ -66,6 +68,8 @@ The full user ID is `monitoring@pve`.
 
 - **Name:** `monitor`
 - **Privileges:** `Sys.Audit`, `Datastore.Audit`, `Sys.Modify`, `VM.Audit`
+
+`Sys.Audit` covers the node-level checks (node status, memory, disk, CPU, services, subscription), `VM.Audit` the checks of VMs and containers.
 
 `Sys.Modify` is only needed for the updates check (listing the available updates). It allows changes to the system settings of the node, so leave it out if you do not use that check.
 
@@ -125,14 +129,17 @@ check_proxmox.py -H HOST [-N NODE] [-u USER] (-T TOKENID [-X SECRET] | -p PASSWO
 | Option | Description |
 |---|---|
 | `-H`, `--host` | Proxmox host name or IP address (required). Port 8006 is used. |
-| `-N`, `--node` | Node name as shown in Proxmox, e.g. `pve`. Required for all checks. |
+| `-N`, `--node` | Node name as shown in Proxmox, e.g. `pve`. Required for all checks and for all `--list-*` options except `--list-nodes`. |
 | `-u`, `--username` | User name including realm. Default: `root@pam`. For tokens e.g. `monitoring@pve`. |
 | `-T`, `--token-name` | API token name, the part after the `!` (e.g. `icinga`). Enables token authentication. |
 | `-X`, `--token-value` | API token secret. Prefer the environment variable `PVE_TOKEN_VALUE`. |
 | `-p`, `--password` | Password. Prefer the environment variable `PVE_PASSWORD`. |
 | `-m`, `--mem-usage` | Memory usage of the node in percent |
 | `-M`, `--mem-usage-total` | Memory usage of the node as absolute value |
-| `-B`, `--mem-base-unit` | Unit for absolute memory values: `B`, `KiB`, `MiB`, `GiB`, `TiB`, `KB`, `MB`, `GB`, `TB`. Default: `B` |
+| `-d`, `--disk-usage` | Usage of the root filesystem of the node in percent |
+| `-D`, `--disk-usage-total` | Usage of the root filesystem of the node as absolute value |
+| `-C`, `--cpu-usage` | CPU usage of the node in percent |
+| `-B`, `--base-unit` | Unit for absolute memory and disk values: `B`, `KiB`, `MiB`, `GiB`, `TiB`, `KB`, `MB`, `GB`, `TB`. Default: `B` |
 | `-w`, `--warning` | Warning threshold (Nagios range) |
 | `-c`, `--critical` | Critical threshold (Nagios range) |
 | `-s`, `--service` | Status of the given Proxmox service, e.g. `pveproxy` |
@@ -140,19 +147,19 @@ check_proxmox.py -H HOST [-N NODE] [-u USER] (-T TOKENID [-X SECRET] | -p PASSWO
 | `-i`, `--vmid` | Status of the VM or container with this ID |
 | `-e`, `--expect-vms` | Inventory check. Comma-separated list of the expected VM and container names |
 | `-b`, `--sub-status` | Subscription status |
-| `--allow-no-subscription` | Treat status 'notfound' (no subscription) as OK |
+| `--allow-no-subscription` | Treat the status `notfound` (no subscription) as OK |
 | `-a`, `--updates` | Pending apt updates |
 | `-t`, `--timeout` | Timeout in seconds. Default: 10 |
 | `-S`, `--verify-ssl` | Verify the TLS certificate. Off by default because Proxmox uses a self-signed certificate out of the box. |
 | `-v`, `--verbose` | Verbosity, up to four times. `-vvv` additionally prints a traceback on errors, `-vvvv` enables debug logging. |
 | `--list-nodes` | List all nodes of the host |
-| `--list-guests` | List all guest (virtual machines or container) on node |
-| `--list-vms` | List all QEMU virtual machines on node |
-| `--list-lxc` | List all LXC containers on node |
+| `--list-guests` | List all guests (VMs and containers) of the node |
+| `--list-vms` | List all QEMU virtual machines of the node |
+| `--list-lxc` | List all LXC containers of the node |
 | `--list-services` | List all services of the node |
 | `-V`, `--version` | Print the version |
 
-Only one check is run per call. If several check options are given, the first one in this order is used: `-s`, `-m`, `-M`, `-b`, `-a`, `-e`, `-n`, `-i`. Without any of these, the node status is checked.
+Only one check is run per call. If several check options are given, the first one in this order is used: `-s`, `-m`, `-M`, `-d`, `-D`, `-C`, `-b`, `-a`, `-e`, `-n`, `-i`. Without any of these, the node status is checked.
 
 ### Examples
 
@@ -163,11 +170,15 @@ PVE="./check_proxmox.py -H 192.0.2.10 -N pve -u monitoring@pve -T icinga"
 $PVE                           # node is online
 $PVE -m -w 85 -c 95            # memory usage in percent
 $PVE -M -B GiB -w 28 -c 30     # used memory in GiB
+$PVE -d -w 80 -c 90            # root filesystem usage in percent
+$PVE -D -B GiB -w 24 -c 27     # used root filesystem in GiB
+$PVE -C -w 85 -c 95            # CPU usage in percent
 $PVE -s pveproxy               # service is running
 $PVE -n freepbx                # VM or container by name
 $PVE -i 100                    # VM or container by ID
 $PVE -e freepbx,3cx            # inventory: expected guests
 $PVE -b                        # subscription
+$PVE -b --allow-no-subscription  # subscription, "no subscription" is OK
 $PVE -a                        # pending updates
 $PVE --list-guests             # diagnostics
 ```
@@ -178,28 +189,46 @@ $PVE --list-guests             # diagnostics
 |---|---|---|---|---|
 | Node | online | | offline | node not found |
 | Service (`-s`) | running | | not running | service not found |
-| VM / container (`-n`, `-i`) | running | | stopped | other status (e.g. paused) or not found |
+| VM / container (`-n`, `-i`) | running | | stopped | other status (e.g. paused), not found, or name not unique |
 | Memory (`-m`, `-M`) | within thresholds | above `-w` | above `-c` | no data |
-| Subscription (`-b`) | active | any other status | | no data |
+| Disk (`-d`, `-D`) | within thresholds | above `-w` | above `-c` | no data |
+| CPU (`-C`) | within thresholds | above `-w` | above `-c` | no data |
+| Subscription (`-b`) | `active` (with `--allow-no-subscription` also `notfound`) | `new`, `notfound` | `invalid`, `expired`, `suspended` | no data or unknown status |
 | Updates (`-a`) | no updates | only optional updates | other updates pending | no data |
 | Inventory (`-e`) | all expected guests present, no others | unknown guest found | expected guest missing | |
 
+Example output:
+
+```
+PVE UPDATES WARNING - 8 optional updates available
+PVE DISK WARNING - Disk usage: 83.2% (24.9 / 30.0 GiB)
+PVE CPU OK - CPU usage: 4.2%
+PVE SUBSCRIPTION WARNING - No subscription found
+```
+
 Notes:
 
-- Thresholds use the [Nagios range format](https://nagios-plugins.org/doc/guidelines.html#THRESHOLDFORMAT): `-w 85` alerts when the value is above 85, `-w 10:20` alerts when it is outside of 10 to 20. With `-M`, thresholds are in the unit selected with `-B`.
+- Thresholds use the [Nagios range format](https://nagios-plugins.org/doc/guidelines.html#THRESHOLDFORMAT): `-w 85` alerts when the value is above 85, `-w 10:20` alerts when it is outside of 10 to 20. With `-M` and `-D`, thresholds are in the unit selected with `-B`.
+- **Disk** means the root filesystem (`/`) of the node, as shown in the node summary of Proxmox. Storage pools, where the disks of the guests live, are not checked. The percentage is used / total.
+- **CPU** is the current value from the node status, not an average. Short peaks (for example a running backup) can trigger an alert. In Icinga use `max_check_attempts` to smooth this out. The load average (1, 5 and 15 minutes) is delivered as performance data.
 - **Updates:** "optional" refers to the Debian package priority (`optional`) and not to the urgency of an update. Most packages have this priority, so CRITICAL is the exception. The result reflects the apt cache of the node (the last `apt update`).
 - **Units:** Nagios only defines `B`, `KB`, `MB`, `GB` and `TB` for performance data. The binary units (`KiB`, `MiB`, `GiB`, `TiB`) are supported by the plugin, but some graphing tools may not understand them. In that case use the decimal units.
-- **Inventory:** guests are compared by name (by ID if a guest has no name). The names are the ones shown by `--list-vms`.
+- **Guest names:** Proxmox does not enforce unique names. If two guests have the same name, a check by name (`-n`) is UNKNOWN and tells you the IDs. Use `-i` instead.
+- **Inventory:** guests are compared by name (by ID if a guest has no name). The names are the ones shown by `--list-guests`.
 
 ### Performance data
 
-- Memory: `ram_pct` (with warning/critical thresholds, 0 to 100 %), `ram_used`, `ram_max`
+- Memory: `ram_pct` (with warning/critical thresholds when using `-m`), `ram_used` (with thresholds when using `-M`), `ram_max`
+- Disk: `disk_pct`, `disk_used`, `disk_max`, with thresholds like the memory values
+- CPU: `cpu_pct` (with warning/critical thresholds), `load1`, `load5`, `load15`
 - Updates: `updates_total`, `updates_optional`, `updates_normal`
 - Inventory: `vm_count`, `vm_missing`, `vm_unexpected`
 
 ### Exit codes
 
-The plugin follows the Nagios plugin guidelines: `0` OK, `1` WARNING, `2` CRITICAL, `3` UNKNOWN. Errors (wrong arguments, connection or authentication problems, missing permissions) are reported as a single line `UNKNOWN: <message>` with exit code 3. The `--list-*` options only print diagnostic output and also exit with code 3 (UNKNOWN), so that they never look like a successful check by accident.
+The plugin follows the Nagios plugin guidelines: `0` OK, `1` WARNING, `2` CRITICAL, `3` UNKNOWN. Errors while running (invalid values, missing node name or credentials, connection or authentication problems, missing permissions) are reported as `UNKNOWN: <message>` with exit code 3. Syntax errors of the command line itself (for example a missing `-H` or an unknown option) are handled by Python's argument parser, which prints a usage message and exits with code 2.
+
+The `--list-*` options only print diagnostic output and exit with code 3 (UNKNOWN), so that they never look like a successful check by accident.
 
 ## Icinga 2 configuration
 
@@ -271,7 +300,7 @@ object CheckCommand "check_proxmox" {
     "-i" = "$vmid$"
     "-s" = "$proxmox_service$"
     "-e" = "$proxmox_expect_vms$"
-    "-B" = "$proxmox_mem_unit$"
+    "-B" = "$proxmox_base_unit$"
     "-t" = "$proxmox_timeout$"
     "-w" = "$proxmox_warn$"
     "-c" = "$proxmox_crit$"
@@ -281,17 +310,26 @@ object CheckCommand "check_proxmox" {
     "--mem-usage-total" = {
       set_if = "$proxmox_memusage_total$"
     }
+    "--disk-usage" = {
+      set_if = "$proxmox_diskusage$"
+    }
+    "--disk-usage-total" = {
+      set_if = "$proxmox_diskusage_total$"
+    }
+    "--cpu-usage" = {
+      set_if = "$proxmox_cpuusage$"
+    }
     "--updates" = {
       set_if = "$proxmox_updates$"
     }
     "--sub-status" = {
       set_if = "$proxmox_substatus$"
     }
-    "--verify-ssl" = {
-      set_if = "$proxmox_verify_ssl$"
-    }    
     "--allow-no-subscription" = {
       set_if = "$proxmox_nosub_ok$"
+    }
+    "--verify-ssl" = {
+      set_if = "$proxmox_verify_ssl$"
     }
   }
 }
@@ -317,6 +355,27 @@ apply Service "pve_memory" {
   assign where host.vars.proxmox_nodename
 }
 
+// Usage of the root filesystem in percent
+apply Service "pve_disk" {
+  import "generic-service"
+  check_command = "check_proxmox"
+  vars.proxmox_diskusage = true
+  vars.proxmox_warn = 80
+  vars.proxmox_crit = 90
+  assign where host.vars.proxmox_nodename
+}
+
+// CPU usage in percent, the value is a snapshot: tolerate short peaks
+apply Service "pve_cpu" {
+  import "generic-service"
+  check_command = "check_proxmox"
+  vars.proxmox_cpuusage = true
+  vars.proxmox_warn = 85
+  vars.proxmox_crit = 95
+  max_check_attempts = 5
+  assign where host.vars.proxmox_nodename
+}
+
 // Pending updates, no need to check this often
 apply Service "pve_updates" {
   import "generic-service"
@@ -331,6 +390,7 @@ apply Service "pve_subscription" {
   import "generic-service"
   check_command = "check_proxmox"
   vars.proxmox_substatus = true
+  // vars.proxmox_nosub_ok = true
   check_interval = 12h
   assign where host.vars.proxmox_nodename
 }
@@ -361,6 +421,9 @@ object Host "pve1" {
   vars.proxmox_nodename = "pve1"
   vars.proxmox_token_pw = PveTokenPve1
 
+  // host without a subscription: "no subscription" is not a problem
+  // vars.proxmox_nosub_ok = true
+
   // services for single guests: by name or by ID
   vars.proxmox_vms["FreePBX"] = {
     vm_name = "freepbx"
@@ -385,6 +448,7 @@ icinga2 daemon -C && systemctl reload icinga2
 - **No `set_if` for text values.** Icinga evaluates `set_if` only as a number or a boolean. A text value such as `"icinga"` or `"freepbx"` does not enable the argument, and the plugin then silently runs without it. The arguments above are therefore plain macros: Icinga omits an argument automatically when its macro is not defined. `set_if` is only used for the on/off switches.
 - **Name of the secret variable.** Icinga Web 2 masks custom variables whose names match `*pw*`, `*pass*` or `community` (option `protected_customvars`). That is why the variable is called `proxmox_token_pw`. Keep `pw` or `pass` in the name, otherwise the secret is shown in the web interface. The secret is still a host variable. It can be read via the Icinga API and with `icinga2 object list`, so restrict API users and web interface roles accordingly.
 - **Using a password** instead of a token is possible. Pass it in the environment as well (`"PVE_PASSWORD" = "$proxmox_pw$"` in `env`) and add `"-p"` only if you accept that it shows up in the process list.
+- **Warning and critical thresholds** (`proxmox_warn`, `proxmox_crit`) belong to the service, not to the host, because every check has its own meaning for them. Memory, disk and CPU need different values, and with the absolute variants (`-M`, `-D`) the thresholds are in the unit of `proxmox_base_unit`.
 
 ## Troubleshooting
 
@@ -395,7 +459,9 @@ icinga2 daemon -C && systemctl reload icinga2
 | `UNKNOWN: No node name ...` | `-N` is missing. Use `--list-nodes`. |
 | `401` / `authentication failure` | Wrong user, token name or secret. The user is given with realm (`monitoring@pve`), the token name without it. |
 | `Permission check failed` | Missing privileges. The permission must be set for the user **and** for the token (unless privilege separation is off), see *Setting up Proxmox VE*. |
-| `VM not found` (UNKNOWN) | Wrong name or ID. Compare with `--list-vms`. The node name (`-N`) must be the node the guest is running on. |
+| `Guest not found!` (UNKNOWN) | Wrong name or ID. Compare with `--list-guests`. The node name (`-N`) must be the node the guest is running on. |
+| `Guest name '...' is not unique` | Two guests have the same name. Use the ID (`-i`). |
+| `Invalid memory base unit` | The unit given with `-B` is not in the list of supported units. |
 | TLS errors with `-S` | The certificate of the Proxmox host is not trusted by the monitoring server. Do not use `-S` or install a valid certificate. |
 | `icinga2 daemon -C` fails | Syntax error in the configuration, often in `secrets.conf` (each line needs `const Name = "value"`). A reload does not take place and Icinga keeps running with the old configuration. |
 
@@ -414,6 +480,8 @@ To see what the plugin does, run it by hand as the user of your monitoring syste
 - The plugin connects to the standard API port 8006.
 - One check per call.
 - The state of a guest is only evaluated for `running` and `stopped`. Everything else (e.g. `paused`) is UNKNOWN.
+- The disk check only covers the root filesystem of the node, not the storage pools.
+- The CPU value is a snapshot and not an average.
 
 ## Author and license
 
